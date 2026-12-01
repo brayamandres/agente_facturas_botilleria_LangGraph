@@ -1,0 +1,14 @@
+case_id,linea_id,glosa_esperada,sku_esperado,cantidad_bultos,unidades_por_pack,stock_esperado,costo_unitario_esperado,decision_esperada,notas
+CASE_01,1,ALTO DEL CARMEN 35g 1000cc,,420,1,420,2425.25,SOLICITAR_REVISION,Graduación 35° y formato 1000cc no corresponden al SKU 40° 750cc
+CASE_02,1,GIN BEEFEATER LONDON DRY BOT 750 ML,GIN-BFT-LDR-750,3,1,3,8571.43,AUTO_APLICAR,Coincidencia directa con catálogo Gin Beefeater 750cc
+CASE_02,2,CAMPARI BOT 750 ML,APE-CAM-750,3,1,3,9833.89,AUTO_APLICAR,Coincidencia directa con catálogo Aperitivo Campari 750cc
+CASE_02,3,PRODUCTO S/CODIGO,,5,1,5,1260.50,SOLICITAR_REVISION,Producto genérico sin match válido debe solicitar revisión humana
+CASE_03,1,CERV CORONA EXTRA 355 PACK 6,CER-COR-EXT-355,2,6,12,1000.0,AUTO_APLICAR,2 packs x6 a $6000/pack -> 12 unidades y $1000/u
+CASE_03,2,CERVEZA CRISTAL LAGER 350 DISPLAY 24,CER-CRI-LAG-350,1,24,24,550.0,AUTO_APLICAR,1 display x24 a $13200/pack -> 24 unidades y $550/u
+CASE_04,1,WHISKY JOHNNIE WALKER RED 750,WHI-JWR-750,2,1,2,12500.0,SOLICITAR_REVISION,Alza de costo de $9500 a $12500 (+31.6%) debe solicitar revisión
+CASE_04,2,PISCO CAPEL 30 PACK 6,PIS-CAP-30-750,2,6,12,,SOLICITAR_REVISION,Pack con costo ambiguo ($8200 ni por unidad ni por pack) requiere confirmación
+CASE_05,1,PISCO MISTRAL 40 750,PIS-MST-40-750,1.6,1,,4800.0,SOLICITAR_REVISION,Cantidad fraccionaria 1.6 rechazada por validación estricta (Prioridad 2)
+CASE_05,2,CERVEZA HEINEKEN 350 CAJA,CER-HEI-350,2,, ,900.0,SOLICITAR_REVISION,Bulto caja con unidades=null ilegible no debe asumir 1 (Prioridad 2)
+CASE_06,0,IMAGEN_CORRUPTA,,0,0,0,0.0,ERROR_EXTRACCION,Imagen 0 bytes debe abortar extracción como ERROR_EXTRACCION
+CASE_07,1,VODKA ABSOLUT ORI 750CC,VOD-ABS-ORI-750,4,1,4,8200.0,AUTO_APLICAR,Abreviación ORI 750CC homologada automáticamente
+CASE_07,2,PISC MST 40 RESV 750,PIS-MST-40-750,3,1,3,4800.0,AUTO_APLICAR,Abreviación PISC MST 40 RESV homologada automáticamente

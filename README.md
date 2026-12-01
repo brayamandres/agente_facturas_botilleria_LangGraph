@@ -180,15 +180,23 @@ Agrega las imágenes de facturas a `data/`. El selector del menú reconoce archi
 | 4. Visualizar inventario | Consultar productos, stock, costo y precio de venta. |
 | 5. Consultar historial de auditoría | Ver las facturas registradas y sus estados. |
 | 6. Sembrar / indexar catálogo inicial | Cargar los productos iniciales y sus embeddings. |
-| 7. Salir | Cerrar la aplicación. |
+| 7. Consultar observabilidad | Ver métricas (precisión, latencia, recursos) y reconstruir trazas en SQLite. |
+| 8. Salir | Cerrar la aplicación. |
 
 Durante una revisión puedes confirmar un candidato, buscar otro SKU existente, crear un producto o dejar el ítem omitido. También puedes usar `p` para pausar la sesión. Las correcciones se solicitan en consola antes de aplicar la decisión.
 
 El historial distingue resultados como `COMPLETADO`, `COMPLETADO_CON_ERRORES`, `PARCIAL`, `PENDIENTE_REVISION` y `ERROR_EXTRACCION`. El detalle por línea permite revisar qué se aplicó y qué requiere atención.
 
-### Trazas opcionales
+### Observabilidad local (`data/observability.sqlite`) y trazas opcionales
 
-Para activar LangSmith, configura una clave válida y cambia `LANGCHAIN_TRACING_V2=true` en `.env`. Sin esa combinación, `src/config.py` desactiva el tracing. Las trazas de las invocaciones instrumentadas se consultan en el proyecto indicado por `LANGCHAIN_PROJECT`.
+El módulo `src/observability/` registra de manera separada respecto de `data/checkpoints.sqlite` la telemetría de ejecuciones, eventos con cronómetro `time.perf_counter()` y evaluaciones en `data/observability.sqlite`:
+
+* `events.py`: inicio, fin, duración, tokens, memoria RSS, errores y reintentos (`parent_event_id` y `secuencia`).
+* `storage.py`: persistencia SQLite independiente y reconstrucción ordenada por `run_id` y `thread_id`.
+* `metrics.py`: precisión por escenario, consistencia intra-glosa, frecuencia de errores, latencia (`p50`/`p95`/`p99`) y consumo de recursos.
+* `privacy.py`: sanitización automática de RUTs, correos, teléfonos, tarjetas, rutas locales de usuario y credenciales antes de guardar o trazar.
+
+Para activar además LangSmith, configura una clave válida y cambia `LANGCHAIN_TRACING_V2=true` en `.env`. Sin esa combinación, `src/config.py` desactiva el tracing externo. Las trazas de las invocaciones instrumentadas se consultan en el proyecto indicado por `LANGCHAIN_PROJECT`.
 
 ## Escenarios para comprobar el funcionamiento
 
@@ -228,6 +236,11 @@ Para conservar evidencia, registra los datos de entrada, el inventario antes y d
 │   │   ├── embeddings.py           # Generación de vectores
 │   │   ├── seed.py                 # Carga del catálogo inicial
 │   │   └── seed_data.json          # Datos de los 40 productos iniciales
+│   ├── observability/
+│   │   ├── events.py               # Registro de duración (perf_counter), tokens, memoria y errores
+│   │   ├── storage.py              # Almacenamiento SQLite (observability.sqlite) y reconstrucción
+│   │   ├── metrics.py              # Precisión, consistencia, errores, latencia y recursos
+│   │   └── privacy.py              # Filtrado y enmascaramiento de PII y credenciales
 │   └── tools/
 │       ├── query_tools.py          # Herramientas de consulta
 │       ├── reasoning_tools.py      # Homologación y análisis de costos

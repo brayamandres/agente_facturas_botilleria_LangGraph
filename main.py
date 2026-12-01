@@ -7,6 +7,7 @@ Permite interactuar con el agente basado en LangGraph con persistencia real en S
 """
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -17,12 +18,30 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from langgraph.types import Command
+from colorist import BgColor, Color
 
-from src.config import DATA_DIR, CHECKPOINT_DB_PATH
+from src.config import (
+    CHECKPOINT_DB_PATH,
+    DATA_DIR,
+    OBSERVABILITY_DB_PATH,
+    OBSERVABILITY_ENV,
+    SYSTEM_VERSION,
+    contexto_trazado_dual_langsmith,
+    verificar_estado_langsmith,
+)
 from src.agent import (
     obtener_grafo_agente,
     construir_payload_intervencion,
     solicitar_decision_humana_consola,
+)
+from src.observability import (
+    finalizar_traza_ejecucion,
+    generar_reporte_observabilidad,
+    iniciar_traza_ejecucion,
+    listar_ejecuciones,
+    reconstruir_ejecucion,
+    registrar_interaccion_humana,
+    registrar_pausa_espera_intervencion,
 )
 from src.services.checkpointer import (
     registrar_sesion,
@@ -35,9 +54,19 @@ from src.services.seed import sembrar_catalogo_inicial
 
 def imprimir_banner():
     """Muestra el banner de presentación del agente."""
+    tracing_on = os.getenv("LANGCHAIN_TRACING_V2", "").lower() in ("true", "1", "yes") and bool(
+        os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY")
+    )
+    proyecto_ls = os.getenv("LANGCHAIN_PROJECT", "agente-facturas-botilleria")
+    modo_traza = (
+        f"DUAL (SQLite local + LangSmith [{proyecto_ls}])"
+        if tracing_on
+        else "SOLO LOCAL (data/observability.sqlite)"
+    )
     print("=" * 75)
     print("      SISTEMA AGÉNTICO DE HOMOLOGACIÓN DE FACTURAS E INVENTARIO")
     print("             Botillería - LangGraph, SQLite & Firebase")
+    print(f"             Observabilidad: {modo_traza}")
     print("=" * 75)
 
 
@@ -99,27 +128,72 @@ def _imprimir_aviso_pausa(thread_id: str, valores: Dict[str, Any]) -> None:
     print(f"  • Ítems ya aplicados:    {len(procesados)} (guardados en Firestore, no se repetirán)")
     print(f"  • Ítems pendientes:      {pendientes_totales} (1 en revisión actual + {len(pendientes_cola)} en cola)")
     print("-" * 75)
-    print("  Puedes cerrar completamente el programa (Opción 7) y retomarla más tarde")
+    print("  Puedes cerrar completamente el programa (Opción 8) y retomarla más tarde")
     print("  seleccionando la Opción 2: 'Reanudar factura pendiente'.")
     print("*" * 75 + "\n")
 
 
-def _conducir_ejecucion_interactiva(grafo: Any, thread_id: str) -> Optional[Dict[str, Any]]:
+def _construir_config_langgraph(
+    thread_id: str,
+    run_id: Optional[str] = None,
+    escenario: Optional[str] = None,
+    parent_run_id: Optional[str] = None,
+    nombre_traza: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Construye el RunnableConfig con correlación local (SQLite) y remota (LangSmith)."""
+    cfg_extra = {"run_id": run_id} if run_id else {}
+    return {
+        "configurable": {"thread_id": thread_id, **cfg_extra},
+        "run_name": nombre_traza or f"factura_agente_{escenario or 'cli'}",
+        "tags": [
+            f"env:{OBSERVABILITY_ENV}",
+            f"ver:{SYSTEM_VERSION}",
+            f"escenario:{escenario or 'cli'}",
+        ],
+        "metadata": {
+            "run_id_local": run_id,
+            "thread_id": thread_id,
+            "parent_run_id": parent_run_id,
+            "version_sistema": SYSTEM_VERSION,
+            "entorno": OBSERVABILITY_ENV,
+            "escenario": escenario or "interactivo_cli",
+        },
+    }
+
+
+def _conducir_ejecucion_interactiva(
+    grafo: Any,
+    thread_id: str,
+    run_id: Optional[str] = None,
+    escenario: Optional[str] = None,
+    parent_run_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Gestiona el ciclo de pausa/reanudación de LangGraph sobre un thread_id activo.
-    Si el grafo se detiene en interrupt(), solicita la decisión humana o permite pausar
-    la sesión en disco; si continúa, reanuda con Command(resume=...).
+    Mide exclusivamente la espera humana al solicitar y recibir decisión del operador,
+    separándola de la latencia de procesamiento del agente.
     """
-    config = {"configurable": {"thread_id": thread_id}}
+    config = _construir_config_langgraph(
+        thread_id=thread_id,
+        run_id=run_id,
+        escenario=escenario,
+        parent_run_id=parent_run_id,
+    )
 
     while True:
         snapshot = grafo.get_state(config)
         valores = snapshot.values or {}
         nodos_siguientes = tuple(snapshot.next or ())
+        run_id_activo = str(run_id or valores.get("run_id") or f"run_{uuid.uuid4().hex[:10]}")
 
         # Si no quedan nodos siguientes, la ejecución del grafo finalizó por completo
         if not nodos_siguientes:
             sincronizar_sesion_con_estado(thread_id, valores, pausada=False)
+            finalizar_traza_ejecucion(
+                run_id=run_id_activo,
+                estado_final=str(valores.get("estado_final") or "COMPLETADO"),
+                datos_estado=valores,
+            )
             imprimir_resumen_final(valores, thread_id=thread_id)
             return valores
 
@@ -132,10 +206,28 @@ def _conducir_ejecucion_interactiva(grafo: Any, thread_id: str) -> Optional[Dict
         # El grafo se encuentra pausado en interrupt() dentro de node_intervencion_humana
         sincronizar_sesion_con_estado(thread_id, valores, pausada=True)
         payload = _extraer_payload_interrupt(snapshot)
+        linea_id = (valores.get("item_actual") or {}).get("linea_id")
+
+        t0_espera = time.perf_counter()
         decision_humana = solicitar_decision_humana_consola(payload, permitir_pausa=True)
+        espera_humana_ms = round((time.perf_counter() - t0_espera) * 1000.0, 3)
+
+        registrar_interaccion_humana(
+            run_id=run_id_activo,
+            thread_id=thread_id,
+            linea_id=linea_id,
+            payload_solicitud=payload,
+            decision_humana=decision_humana,
+            espera_humana_ms=espera_humana_ms,
+        )
 
         if decision_humana.get("tipo_accion") == "PAUSAR_SESION":
             sincronizar_sesion_con_estado(thread_id, valores, pausada=True)
+            registrar_pausa_espera_intervencion(
+                run_id=run_id_activo,
+                thread_id=thread_id,
+                motivo="Sesión pausada por el operador",
+            )
             _imprimir_aviso_pausa(thread_id, valores)
             return None
 
@@ -143,22 +235,47 @@ def _conducir_ejecucion_interactiva(grafo: Any, thread_id: str) -> Optional[Dict
         grafo.invoke(Command(resume=decision_humana), config=config)
 
 
-def ejecutar_agente_factura(ruta_imagen: Path, grafo: Optional[Any] = None):
+def ejecutar_agente_factura(
+    ruta_imagen: Path,
+    grafo: Optional[Any] = None,
+    escenario: str = "interactivo_cli",
+) -> Optional[Dict[str, Any]]:
     """
-    Inicia una nueva sesión de procesamiento de factura con un thread_id persistido en SQLite.
+    Inicia una nueva sesión de procesamiento de factura (`thread_id`) con un intento
+    concreto de ejecución (`run_id`), registrando inicio, versión, escenario y resultado.
     """
     grafo_activo = grafo or obtener_grafo_agente()
     thread_id = f"sesion-factura-{uuid.uuid4().hex[:8]}"
-    config = {"configurable": {"thread_id": thread_id}}
+    run_id = iniciar_traza_ejecucion(
+        thread_id=thread_id,
+        ruta_imagen=str(ruta_imagen),
+        version_sistema=SYSTEM_VERSION,
+        entorno=OBSERVABILITY_ENV,
+        escenario=escenario,
+        origen_intento="NUEVA_EJECUCION",
+    )
+    config = _construir_config_langgraph(
+        thread_id=thread_id,
+        run_id=run_id,
+        escenario=escenario,
+        parent_run_id=None,
+        nombre_traza=f"ejecucion_factura:{ruta_imagen.name}",
+    )
 
     print("\n" + "#" * 75)
     print(" INICIANDO FLUJO DEL AGENTE CON LANGGRAPH (PERSISTENCIA SQLITE)")
     print(f" Archivo a procesar: {ruta_imagen.name}")
-    print(f" Thread ID asignado: {thread_id}")
+    print(f" Thread ID (sesión): {thread_id}")
+    print(f" Run ID (intento):   {run_id} | Escenario: {escenario} | Versión: {SYSTEM_VERSION}")
     print("#" * 75)
 
     estado_inicial = {
         "ruta_imagen": str(ruta_imagen),
+        "thread_id": thread_id,
+        "run_id": run_id,
+        "parent_run_id": None,
+        "version_sistema": SYSTEM_VERSION,
+        "escenario_ejecucion": escenario,
         "datos_factura": {},
         "es_duplicada": False,
         "info_duplicada": None,
@@ -171,24 +288,42 @@ def ejecutar_agente_factura(ruta_imagen: Path, grafo: Optional[Any] = None):
         "requiere_intervencion": False,
         "datos_intervencion_humana": None,
         "auditoria_id": None,
-        "mensajes_bitacora": [f"Sesión iniciada con thread_id: '{thread_id}'."],
+        "mensajes_bitacora": [f"Sesión iniciada con thread_id: '{thread_id}' (run_id: '{run_id}')."],
         "estado_final": "INICIADO",
     }
 
     try:
         registrar_sesion(thread_id, ruta_imagen)
-        grafo_activo.invoke(estado_inicial, config=config)
-        _conducir_ejecucion_interactiva(grafo_activo, thread_id)
+        with contexto_trazado_dual_langsmith():
+            grafo_activo.invoke(estado_inicial, config=config)
+            return _conducir_ejecucion_interactiva(
+                grafo_activo,
+                thread_id,
+                run_id=run_id,
+                escenario=escenario,
+            )
     except KeyboardInterrupt:
         snapshot = grafo_activo.get_state(config)
+        registrar_pausa_espera_intervencion(
+            run_id=run_id,
+            thread_id=thread_id,
+            motivo="Interrupción por teclado (Ctrl+C)",
+        )
         if snapshot and snapshot.values:
             sincronizar_sesion_con_estado(thread_id, snapshot.values, pausada=True)
             _imprimir_aviso_pausa(thread_id, snapshot.values)
         else:
-            print(f"\n⏸️ Ejecución interrumpida. Sesión '{thread_id}' registrada en SQLite.")
+            print(f"\n⏸️ Ejecución interrumpida (ESPERANDO_INTERVENCION). Sesión '{thread_id}' registrada en SQLite.")
+        return None
     except Exception as e:
+        finalizar_traza_ejecucion(
+            run_id=run_id,
+            estado_final="ERROR",
+            datos_estado={"mensajes_bitacora": [str(e)]},
+        )
         print(f"\n❌ Error durante la ejecución del agente: {e}")
         print("Verifica que las credenciales en .env y los servicios de Firebase/Gemini estén correctamente configurados.")
+        return None
 
 
 def mostrar_contexto_recuperado(thread_id: str, valores: Dict[str, Any]) -> None:
@@ -246,11 +381,14 @@ def mostrar_contexto_recuperado(thread_id: str, valores: Dict[str, Any]) -> None
     print("=" * 75)
 
 
-def reanudar_factura_pendiente(grafo: Optional[Any] = None) -> Optional[Path]:
+def reanudar_factura_pendiente(
+    grafo: Optional[Any] = None,
+    escenario: str = "reanudacion_cli",
+) -> Optional[Path]:
     """
-    Lista las sesiones con facturas pausadas en SQLite, recupera su estado completo
-    (ítems procesados, decisiones previas e ítems pendientes) y retoma la ejecución
-    con Command(resume=...) sin repetir OCR ni actualizaciones previas.
+    Lista las sesiones con facturas pausadas en SQLite, recupera su estado completo,
+    crea un nuevo `run_id` vinculado al intento previo (`parent_run_id`) y retoma
+    la ejecución con Command(resume=...) sin repetir OCR ni actualizaciones previas.
     """
     grafo_activo = grafo or obtener_grafo_agente()
     sesiones = listar_sesiones_pendientes()
@@ -307,16 +445,54 @@ def reanudar_factura_pendiente(grafo: Optional[Any] = None) -> Optional[Path]:
 
     mostrar_contexto_recuperado(thread_id_elegido, snapshot.values)
 
+    run_id_anterior = snapshot.values.get("run_id")
+    if not run_id_anterior:
+        previas = [
+            ej for ej in listar_ejecuciones(limit=50)
+            if ej.get("thread_id") == thread_id_elegido
+        ]
+        if previas:
+            run_id_anterior = previas[0].get("run_id")
+
+    escenario_previo = snapshot.values.get("escenario_ejecucion") or escenario
+    nuevo_run_id = iniciar_traza_ejecucion(
+        thread_id=thread_id_elegido,
+        ruta_imagen=str(ruta_factura),
+        parent_run_id=run_id_anterior,
+        version_sistema=SYSTEM_VERSION,
+        entorno=OBSERVABILITY_ENV,
+        escenario=escenario_previo,
+        origen_intento="REANUDACION",
+    )
+    print(f" Continuando sesión '{thread_id_elegido}' | Nuevo Run ID: {nuevo_run_id} (previo: {run_id_anterior or 'N/A'})")
+
     try:
-        _conducir_ejecucion_interactiva(grafo_activo, thread_id_elegido)
+        with contexto_trazado_dual_langsmith():
+            _conducir_ejecucion_interactiva(
+                grafo_activo,
+                thread_id_elegido,
+                run_id=nuevo_run_id,
+                escenario=escenario_previo,
+                parent_run_id=run_id_anterior,
+            )
         return ruta_factura
     except KeyboardInterrupt:
         snap_post = grafo_activo.get_state(config)
+        registrar_pausa_espera_intervencion(
+            run_id=nuevo_run_id,
+            thread_id=thread_id_elegido,
+            motivo="Interrupción por teclado durante reanudación",
+        )
         if snap_post and snap_post.values:
             sincronizar_sesion_con_estado(thread_id_elegido, snap_post.values, pausada=True)
             _imprimir_aviso_pausa(thread_id_elegido, snap_post.values)
         return ruta_factura
     except Exception as e:
+        finalizar_traza_ejecucion(
+            run_id=nuevo_run_id,
+            estado_final="ERROR",
+            datos_estado={"mensajes_bitacora": [str(e)]},
+        )
         print(f"\n❌ Error al reanudar la sesión '{thread_id_elegido}': {e}")
         return None
 
@@ -330,6 +506,8 @@ def imprimir_resumen_final(estado, thread_id: Optional[str] = None):
     datos = estado.get("datos_factura") or {}
     if thread_id:
         print(f" Thread ID:          {thread_id}")
+    if estado.get("run_id"):
+        print(f" Run ID (Trazas):    {estado.get('run_id')}")
     print(f" Proveedor:          {datos.get('proveedor') or 'N/A'}")
     print(f" Folio Factura:      {datos.get('numero_factura') or 'N/A'}")
     print(f" Estado Final:       {estado.get('estado_final')}")
@@ -411,6 +589,87 @@ def ver_historial_auditoria():
         print(f"\n❌ Error al consultar historial de auditoría: {e}")
 
 
+def ver_panel_observabilidad():
+    """Despliega métricas consolidadas y la reconstrucción de trazas desde `data/observability.sqlite`."""
+    try:
+        reporte = generar_reporte_observabilidad()
+        prec = reporte["precision"]
+        cons = reporte["consistencia"]
+        err = reporte["errores"]
+        lat = reporte["latencia"]
+        rec = reporte["recursos"]
+        priv = reporte["privacidad"]
+
+        print("\n" + "=" * 75)
+        print(f" {BgColor.CYAN}[OBSERVABILIDAD Y TRAZABILIDAD - SQLITE]{BgColor.OFF} {OBSERVABILITY_DB_PATH}")
+        print("=" * 75)
+        estado_ls = verificar_estado_langsmith(enviar_prueba=False)
+        print(f" Versión: {reporte['version_sistema']} | Entorno: {OBSERVABILITY_ENV} | Modo trazas: {estado_ls['modo']}")
+        print(f" Proyecto LangSmith: {estado_ls.get('proyecto')} | Estado: {estado_ls.get('mensaje')}")
+        print(f" Generado: {reporte['generado_en']}")
+
+        ind = reporte.get("indicadores") or {}
+        prec_auto_txt = (ind.get("precision_automatica") or {}).get("texto", "no disponible")
+        cob_auto_txt = (ind.get("cobertura_automatica") or {}).get("texto", "no disponible")
+        cons_txt = (ind.get("consistencia") or {}).get("texto", "no disponible")
+        hitl_txt = (ind.get("intervencion_humana") or {}).get("texto", "no disponible")
+        err_txt = (ind.get("frecuencia_errores") or {}).get("texto", "no disponible")
+
+        print("-" * 75)
+        print(f" {Color.CYAN}[1] PRECISIÓN, COBERTURA Y CONSISTENCIA (IE1){Color.OFF}")
+        print(f"   • Precisión automática:      {prec_auto_txt}")
+        print(f"   • Cobertura automática:      {cob_auto_txt}")
+        print(f"   • Intervención humana:       {hitl_txt}")
+        print(f"   • Consistencia casos:        {cons_txt} | Integridad trazas: {cons['tasa_integridad_trazas'] if cons['tasa_integridad_trazas'] is not None else 0.0:.1%}")
+
+        print("-" * 75)
+        print(f" {Color.CYAN}[2] LATENCIA Y CUELLOS DE BOTELLA (IE2 / IE3){Color.OFF}")
+        ej_lat = lat["ejecuciones"]
+        esp_lat = lat.get("espera_humana") or {}
+        lat_txt = (ind.get("latencia") or {}).get("texto", "no disponible")
+        print(f"   • Procesamiento agente:      {lat_txt}")
+        print(f"   • Espera humana (separada):  {esp_lat.get('eventos_espera', 0)} respuestas | Total: {esp_lat.get('total_espera_ms', 0.0):.1f} ms")
+        if lat["cuellos_de_botella"]:
+            top_b = lat["cuellos_de_botella"][0]
+            print(f"   • Principal cuello botella:  '{top_b['etapa']}' (acumulado: {top_b['tiempo_acumulado_ms']:.1f} ms, p95: {top_b['p95_ms']:.1f} ms)")
+
+        print("-" * 75)
+        print(f" {Color.CYAN}[3] ERRORES, RECURSOS Y PRIVACIDAD (IE2 / IE3 / IE8){Color.OFF}")
+        print(f"   • Frecuencia de errores:     {err_txt}")
+        rec_txt = (ind.get("recursos") or {}).get("texto", "no disponible")
+        print(f"   • Recursos:                  {rec_txt}")
+        print(f"   • Datos sensibles filtrados: {priv['datos_sensibles_filtrados']} (PII/credenciales protegidas)")
+
+        ultimas = listar_ejecuciones(limit=1)
+        if ultimas:
+            run_id = ultimas[0]["run_id"]
+            traza = reconstruir_ejecucion(run_id)
+            integ = traza["integridad_traza"]
+            print("-" * 75)
+            print(f" {Color.CYAN}[4] RECONSTRUCCIÓN ÚLTIMA EJECUCIÓN: {run_id}{Color.OFF}")
+            print(f"   • Thread: {ultimas[0]['thread_id']} | Estado: {ultimas[0]['estado_final']} | Secuencia íntegra: {integ['secuencia_estricta']}")
+            for ev in traza["eventos"][:12]:
+                lid_txt = f"L{ev['linea_id']}" if ev.get("linea_id") is not None else "CAB"
+                mod_txt = f" [{ev['modelo']}]" if ev.get("modelo") else ""
+                print(f"     #{ev['secuencia']:02d} [{lid_txt}] {ev['etapa']:<24} | {ev['resultado']:<16} | {ev['duracion_ms']:>7.2f} ms{mod_txt}")
+            if len(traza["eventos"]) > 12:
+                print(f"     ... y {len(traza['eventos']) - 12} evento(s) adicional(es).")
+        print("=" * 75 + "\n")
+        if estado_ls.get("habilitado") and sys.stdin and sys.stdin.isatty():
+            enviar_ping = input("¿Enviar traza de verificación en vivo a LangSmith ahora? (s/N): ").strip().lower()
+            if enviar_ping in ("s", "si", "sí", "y", "yes"):
+                res_ping = verificar_estado_langsmith(enviar_prueba=True)
+                if res_ping.get("conectado"):
+                    confirm_txt = "lectura confirmada" if res_ping.get("confirmada_lectura") else "encolada vía flush"
+                    print(f" ✅ Traza de prueba enviada ({confirm_txt}) | run_id_prueba: {res_ping.get('run_id_prueba')}")
+                    if res_ping.get("url_traza"):
+                        print(f" 🔗 URL LangSmith: {res_ping['url_traza']}")
+                else:
+                    print(f" ⚠️ {res_ping.get('mensaje')}")
+    except Exception as e:
+        print(f"\n❌ Error al consultar observabilidad: {e}")
+
+
 def menu_principal():
     """Despliega el menú interactivo reutilizando una única instancia compilada del grafo con SQLite."""
     grafo = obtener_grafo_agente()
@@ -437,10 +696,11 @@ def menu_principal():
         print("  4. Visualizar inventario en Firestore")
         print("  5. Consultar historial de auditoría (Memoria de largo plazo)")
         print("  6. Sembrar / Indexar catálogo inicial con Embeddings en Firestore")
-        print("  7. Salir")
+        print("  7. Consultar métricas y trazabilidad de observabilidad (SQLite)")
+        print("  8. Salir")
         print("-" * 75)
 
-        opcion = input("Ingresa tu opción (1-7): ").strip()
+        opcion = input("Ingresa tu opción (1-8): ").strip()
 
         if opcion == "1":
             facturas = listar_facturas_disponibles()
@@ -476,7 +736,7 @@ def menu_principal():
                 print(f"\n⚠️ No hay facturas en '{DATA_DIR}'.")
             elif ultima_factura_procesada and ultima_factura_procesada.exists():
                 print(f"\nRe-procesando última factura procesada ('{ultima_factura_procesada.name}') para demostrar el bloqueo adaptativo ante duplicados...")
-                ejecutar_agente_factura(ultima_factura_procesada, grafo=grafo)
+                ejecutar_agente_factura(ultima_factura_procesada, grafo=grafo, escenario="control_duplicados")
             else:
                 print("\nNo se ha procesado ninguna factura en esta sesión aún. Selecciona cuál deseas probar:")
                 for idx, f in enumerate(facturas, start=1):
@@ -489,7 +749,7 @@ def menu_principal():
 
                 ultima_factura_procesada = ruta_seleccionada
                 print(f"\nRe-procesando '{ruta_seleccionada.name}' para demostrar el bloqueo adaptativo ante duplicados...")
-                ejecutar_agente_factura(ruta_seleccionada, grafo=grafo)
+                ejecutar_agente_factura(ruta_seleccionada, grafo=grafo, escenario="control_duplicados")
 
             input("\nPresiona Enter para volver al menú...")
 
@@ -509,6 +769,10 @@ def menu_principal():
             input("Presiona Enter para volver al menú...")
 
         elif opcion == "7":
+            ver_panel_observabilidad()
+            input("Presiona Enter para volver al menú...")
+
+        elif opcion == "8":
             print("\n¡Gracias por utilizar el Agente de Facturas para Botillería! Hasta luego.\n")
             break
         else:

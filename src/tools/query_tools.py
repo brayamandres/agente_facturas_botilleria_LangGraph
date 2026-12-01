@@ -14,6 +14,7 @@ from src.services.firebase import (
     get_equivalencias_collection,
 )
 from src.services.embeddings import generar_embedding
+from src.observability.events import registrar_operacion
 from src.services.gemini import (
     extraer_datos_factura,
     validar_esquema_extraccion,
@@ -75,91 +76,108 @@ def consultar_duplicidad_factura(folio=None, proveedor=None):
     Returns:
         dict: Diccionario con 'es_duplicada', 'estado_verificacion' y 'registro_existente' si aplica.
     """
-    # Caso 1: Folio no especificado o ilegible -> se continúa sin verificar duplicidad
-    folio_limpio = str(folio).strip() if folio is not None else ""
-    if not folio_limpio or folio_limpio.lower() in ["none", "null", "s/f", "n/a"]:
-        return {
-            "es_duplicada": False,
-            "estado_verificacion": "FOLIO_ILEGIBLE",
-            "mensaje": "Folio no especificado o ilegible. Se continúa sin verificar duplicidad.",
-        }
+    with registrar_operacion(
+        etapa="tool_consultar_duplicidad",
+        detalle_inicial={"folio": folio, "proveedor": proveedor},
+    ) as span:
+        # Caso 1: Folio no especificado o ilegible -> se continúa sin verificar duplicidad
+        folio_limpio = str(folio).strip() if folio is not None else ""
+        if not folio_limpio or folio_limpio.lower() in ["none", "null", "s/f", "n/a"]:
+            res = {
+                "es_duplicada": False,
+                "estado_verificacion": "FOLIO_ILEGIBLE",
+                "mensaje": "Folio no especificado o ilegible. Se continúa sin verificar duplicidad.",
+            }
+            span.set_resultado("FOLIO_ILEGIBLE")
+            return res
 
-    try:
-        historial_ref = get_historial_collection()
-        query = historial_ref.where(filter=FieldFilter("folio", "==", folio_limpio))
+        try:
+            historial_ref = get_historial_collection()
+            query = historial_ref.where(filter=FieldFilter("folio", "==", folio_limpio))
 
-        proveedor_limpio = str(proveedor).strip() if proveedor is not None else ""
-        if proveedor_limpio and proveedor_limpio.lower() not in ["none", "null", "desconocido", "n/a"]:
-            query = query.where(filter=FieldFilter("proveedor", "==", proveedor_limpio))
+            proveedor_limpio = str(proveedor).strip() if proveedor is not None else ""
+            if proveedor_limpio and proveedor_limpio.lower() not in ["none", "null", "desconocido", "n/a"]:
+                query = query.where(filter=FieldFilter("proveedor", "==", proveedor_limpio))
 
-        docs = list(query.stream())
-        if docs:
-            doc_completado = None
-            datos_completado = None
-            doc_parcial = None
-            datos_parcial = None
+            docs = list(query.stream())
+            if docs:
+                doc_completado = None
+                datos_completado = None
+                doc_parcial = None
+                datos_parcial = None
 
-            for doc in docs:
-                datos_doc = doc.to_dict() or {}
-                estado_doc = str(datos_doc.get("estado") or "COMPLETADO").strip().upper()
-                if estado_doc not in _ESTADOS_REINTENTABLES:
-                    doc_completado = doc
-                    datos_completado = datos_doc
-                    break
-                doc_parcial = doc
-                datos_parcial = datos_doc
+                for doc in docs:
+                    datos_doc = doc.to_dict() or {}
+                    estado_doc = str(datos_doc.get("estado") or "COMPLETADO").strip().upper()
+                    if estado_doc not in _ESTADOS_REINTENTABLES:
+                        doc_completado = doc
+                        datos_completado = datos_doc
+                        break
+                    doc_parcial = doc
+                    datos_parcial = datos_doc
 
-            # Si ya existe un registro COMPLETADO sin errores -> bloquear como duplicada
-            if doc_completado is not None and datos_completado is not None:
-                return {
-                    "es_duplicada": True,
-                    "estado_verificacion": "DUPLICADA",
-                    "mensaje": (
-                        f"La factura folio '{folio_limpio}' de "
-                        f"'{proveedor_limpio or 'Proveedor desconocido'}' ya fue registrada y completada previamente."
-                    ),
-                    "registro_existente": {
-                        "id": doc_completado.id,
-                        "estado": datos_completado.get("estado", "COMPLETADO"),
-                        "fecha": str(datos_completado.get("fecha_procesamiento")),
-                        "total_items": datos_completado.get("total_items", 0),
-                    },
-                }
+                # Si ya existe un registro COMPLETADO sin errores -> bloquear como duplicada
+                if doc_completado is not None and datos_completado is not None:
+                    res = {
+                        "es_duplicada": True,
+                        "estado_verificacion": "DUPLICADA",
+                        "mensaje": (
+                            f"La factura folio '{folio_limpio}' de "
+                            f"'{proveedor_limpio or 'Proveedor desconocido'}' ya fue registrada y completada previamente."
+                        ),
+                        "registro_existente": {
+                            "id": doc_completado.id,
+                            "estado": datos_completado.get("estado", "COMPLETADO"),
+                            "fecha": str(datos_completado.get("fecha_procesamiento")),
+                            "total_items": datos_completado.get("total_items", 0),
+                        },
+                    }
+                    span.set_resultado("DUPLICADA")
+                    return res
 
-            # Si solo existe registro previo con errores (COMPLETADO_CON_ERRORES) -> permitir reintento selectivo
-            if doc_parcial is not None and datos_parcial is not None:
-                estado_previo = datos_parcial.get("estado", "COMPLETADO_CON_ERRORES")
-                return {
-                    "es_duplicada": False,
-                    "es_reintento_parcial": True,
-                    "estado_verificacion": "REINTENTO_CON_ERRORES",
-                    "mensaje": (
-                        f"La factura folio '{folio_limpio}' tiene un registro previo en estado "
-                        f"'{estado_previo}' (ID: {doc_parcial.id}). Se retomarán solo las líneas fallidas."
-                    ),
-                    "registro_existente": {
-                        "id": doc_parcial.id,
-                        "estado": estado_previo,
-                        "fecha": str(datos_parcial.get("fecha_procesamiento")),
-                        "total_items": datos_parcial.get("total_items", 0),
-                        "items": list(datos_parcial.get("items") or []),
-                    },
-                }
+                # Si solo existe registro previo con errores (COMPLETADO_CON_ERRORES) -> permitir reintento selectivo
+                if doc_parcial is not None and datos_parcial is not None:
+                    estado_previo = datos_parcial.get("estado", "COMPLETADO_CON_ERRORES")
+                    res = {
+                        "es_duplicada": False,
+                        "es_reintento_parcial": True,
+                        "estado_verificacion": "REINTENTO_CON_ERRORES",
+                        "mensaje": (
+                            f"La factura folio '{folio_limpio}' tiene un registro previo en estado "
+                            f"'{estado_previo}' (ID: {doc_parcial.id}). Se retomarán solo las líneas fallidas."
+                        ),
+                        "registro_existente": {
+                            "id": doc_parcial.id,
+                            "estado": estado_previo,
+                            "fecha": str(datos_parcial.get("fecha_procesamiento")),
+                            "total_items": datos_parcial.get("total_items", 0),
+                            "items": list(datos_parcial.get("items") or []),
+                        },
+                    }
+                    span.set_resultado("REINTENTO_CON_ERRORES")
+                    return res
 
-        # Caso 2: Folio legible y verificado sin coincidencias
-        return {
-            "es_duplicada": False,
-            "estado_verificacion": "VERIFICADA_NUEVA",
-            "mensaje": f"Factura folio '{folio_limpio}' es nueva y no está duplicada.",
-        }
-    except Exception as e:
-        # Caso 3: Error real de conexión o consulta a Firestore -> reportar fallo de verificación
-        return {
-            "es_duplicada": None,
-            "estado_verificacion": "ERROR_CONSULTA",
-            "error": str(e),
-            "mensaje": f"Error al consultar duplicidad en Firestore: {e}",
-        }
+            # Caso 2: Folio legible y verificado sin coincidencias
+            res = {
+                "es_duplicada": False,
+                "estado_verificacion": "VERIFICADA_NUEVA",
+                "mensaje": f"Factura folio '{folio_limpio}' es nueva y no está duplicada.",
+            }
+            span.set_resultado("VERIFICADA_NUEVA")
+            return res
+        except Exception as e:
+            # Caso 3: Error real de conexión o consulta a Firestore -> reportar fallo de verificación
+            span.set_resultado(
+                "ERROR_CONSULTA",
+                tipo_error="ERROR_CONSULTA",
+                mensaje_error=str(e),
+            )
+            return {
+                "es_duplicada": None,
+                "estado_verificacion": "ERROR_CONSULTA",
+                "error": str(e),
+                "mensaje": f"Error al consultar duplicidad en Firestore: {e}",
+            }
 
 
 @tool
@@ -167,59 +185,87 @@ def buscar_candidatos_vectoriales(glosa=None, formato=None, top_k=3):
     """
     Realiza una búsqueda semántica de los productos más cercanos en Firestore
     comparando el vector de la glosa de la factura contra los embeddings del catálogo interno.
-
-    Args:
-        glosa (str | None): Glosa de la línea de factura a buscar.
-        formato (str | None): Formato detectado de la línea de factura (opcional).
-        top_k (int, optional): Número máximo de candidatos a retornar. Default es 3.
-
-    Returns:
-        list[dict]: Lista de diccionarios con los productos candidatos más similares.
+    Mide por separado: carga inicial del modelo, generación de embedding, consulta vectorial
+    y cantidad/SKUs recuperados.
     """
     glosa_limpia = str(glosa).strip() if glosa and str(glosa).strip().lower() != "null" else ""
     formato_limpio = str(formato).strip() if formato and str(formato).strip().lower() != "null" else ""
 
-    if not glosa_limpia:
-        return []
+    with registrar_operacion(
+        etapa="tool_buscar_candidatos_vectoriales",
+        detalle_inicial={"glosa": glosa_limpia, "formato": formato_limpio, "top_k": top_k},
+    ) as span_tool:
+        if not glosa_limpia:
+            span_tool.set_resultado(
+                "GLOSA_VACIA",
+                detalle={"cantidad_candidatos": 0, "skus_recuperados": []},
+            )
+            return []
 
-    texto_busqueda = f"{glosa_limpia} {formato_limpio}".strip()
-    vector_query = generar_embedding(texto_busqueda)
+        texto_busqueda = f"{glosa_limpia} {formato_limpio}".strip()
+        vector_query = generar_embedding(texto_busqueda)
 
-    productos_ref = get_productos_collection()
-    try:
-        query_vectorial = productos_ref.find_nearest(
-            vector_field="embedding",
-            query_vector=Vector(vector_query),
-            distance_measure=DistanceMeasure.COSINE,
-            limit=top_k,
-            distance_result_field="distancia_coseno",
+        with registrar_operacion(
+            etapa="firestore_consulta_vectorial",
+            detalle_inicial={"top_k": top_k, "dimensiones_vector": len(vector_query)},
+        ) as span_vec:
+            productos_ref = get_productos_collection()
+            try:
+                query_vectorial = productos_ref.find_nearest(
+                    vector_field="embedding",
+                    query_vector=Vector(vector_query),
+                    distance_measure=DistanceMeasure.COSINE,
+                    limit=top_k,
+                    distance_result_field="distancia_coseno",
+                )
+            except TypeError:
+                query_vectorial = productos_ref.find_nearest(
+                    vector_field="embedding",
+                    query_vector=Vector(vector_query),
+                    distance_measure=DistanceMeasure.COSINE,
+                    limit=top_k,
+                )
+
+            candidatos = []
+            for doc in query_vectorial.get():
+                data = doc.to_dict()
+                item_cand = {
+                    "sku": doc.id,
+                    "nombre": data.get("nombre", ""),
+                    "marca": data.get("marca", ""),
+                    "formato": data.get("formato", ""),
+                    "precio_costo_actual": data.get("precio_costo", 0),
+                    "precio_venta_actual": data.get("precio_venta", 0),
+                    "stock_actual": data.get("stock_actual", 0),
+                }
+                distancia = data.get("distancia_coseno")
+                if isinstance(distancia, (int, float)):
+                    item_cand["similitud_vectorial"] = round(max(0.0, min(1.0, 1.0 - float(distancia))), 4)
+                candidatos.append(item_cand)
+
+            skus_rec = [c["sku"] for c in candidatos if c.get("sku")]
+            sim_res = [
+                {"sku": c["sku"], "similitud_vectorial": c.get("similitud_vectorial")}
+                for c in candidatos
+                if c.get("sku")
+            ]
+            span_vec.set_resultado(
+                "OK" if candidatos else "SIN_CANDIDATOS",
+                detalle={
+                    "cantidad_candidatos": len(candidatos),
+                    "skus_recuperados": skus_rec,
+                    "similitudes": sim_res,
+                },
+            )
+
+        span_tool.set_resultado(
+            "OK" if candidatos else "SIN_CANDIDATOS",
+            detalle={
+                "cantidad_candidatos": len(candidatos),
+                "skus_recuperados": [c["sku"] for c in candidatos if c.get("sku")],
+            },
         )
-    except TypeError:
-        query_vectorial = productos_ref.find_nearest(
-            vector_field="embedding",
-            query_vector=Vector(vector_query),
-            distance_measure=DistanceMeasure.COSINE,
-            limit=top_k,
-        )
-
-    candidatos = []
-    for doc in query_vectorial.get():
-        data = doc.to_dict()
-        item_cand = {
-            "sku": doc.id,
-            "nombre": data.get("nombre", ""),
-            "marca": data.get("marca", ""),
-            "formato": data.get("formato", ""),
-            "precio_costo_actual": data.get("precio_costo", 0),
-            "precio_venta_actual": data.get("precio_venta", 0),
-            "stock_actual": data.get("stock_actual", 0),
-        }
-        distancia = data.get("distancia_coseno")
-        if isinstance(distancia, (int, float)):
-            item_cand["similitud_vectorial"] = round(max(0.0, min(1.0, 1.0 - float(distancia))), 4)
-        candidatos.append(item_cand)
-
-    return candidatos
+        return candidatos
 
 
 @tool

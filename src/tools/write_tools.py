@@ -24,6 +24,7 @@ from src.services.firebase import (
     get_equivalencias_collection,
 )
 from src.services.embeddings import generar_embedding
+from src.observability.events import inspeccionar_error_diccionario, registrar_operacion
 
 
 _VALORES_VACIOS = {"none", "null", "n/a", "s/f", "desconocido", ""}
@@ -129,12 +130,159 @@ def _obtener_coleccion_movimientos(productos_ref: Any) -> Any:
     return None
 
 
+def _ejecutar_con_reintentos_tx(
+    cliente_db: Any,
+    transaccion_inicial: Any,
+    fn_tx: Any,
+    sku: str,
+    id_op: Optional[str],
+    max_reintentos: int = 3,
+    operacion_desc: str = "actualizar",
+) -> tuple[Any, Optional[Exception], int]:
+    """
+    Ejecuta una función transaccional de Firestore con reintentos controlados y backoff exponencial,
+    registrando cada intento como evento de observabilidad (`transaccion_firestore`) y diferenciando
+    MOVIMIENTO_APLICADO, MOVIMIENTO_YA_APLICADO, ESCRITURA_FALLIDA y REINTENTO_EXITOSO.
+    """
+    ultimo_error_tx: Optional[Exception] = None
+    resultado_tx = None
+    intentos_realizados = 0
+
+    for intento in range(1, max_reintentos + 1):
+        intentos_realizados = intento
+        with registrar_operacion(
+            etapa="transaccion_firestore",
+            numero_intento=intento,
+            detalle_inicial={"sku": sku, "id_operacion": id_op, "operacion": operacion_desc},
+        ) as span:
+            try:
+                tx_activa = cliente_db.transaction() if intento > 1 else transaccion_inicial
+                resultado_tx = fn_tx(tx_activa)
+
+                if operacion_desc == "crear_producto":
+                    if resultado_tx == "SKU_EXISTENTE":
+                        span.set_resultado(
+                            "ESCRITURA_FALLIDA",
+                            tipo_error="SKU_EXISTENTE",
+                            mensaje_error=f"El SKU '{sku}' ya existe en catálogo.",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento, "incremento_inventario": 0},
+                        )
+                    elif resultado_tx == "YA_APLICADO":
+                        span.set_resultado(
+                            "MOVIMIENTO_YA_APLICADO",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento, "incremento_inventario": 0},
+                        )
+                    else:
+                        span.set_resultado(
+                            "REINTENTO_EXITOSO" if intento > 1 else "MOVIMIENTO_APLICADO",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento},
+                        )
+                else:
+                    datos_r, plan_r = resultado_tx if isinstance(resultado_tx, tuple) else (None, None)
+                    if datos_r is None or plan_r is None:
+                        span.set_resultado(
+                            "ESCRITURA_FALLIDA",
+                            tipo_error="SKU_INEXISTENTE",
+                            mensaje_error=f"No se encontró el SKU '{sku}' en la transacción.",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento, "incremento_inventario": 0},
+                        )
+                    elif plan_r.get("ya_aplicado"):
+                        span.set_resultado(
+                            "MOVIMIENTO_YA_APLICADO",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento, "incremento_inventario": 0},
+                        )
+                    else:
+                        span.set_resultado(
+                            "REINTENTO_EXITOSO" if intento > 1 else "MOVIMIENTO_APLICADO",
+                            detalle={"id_operacion": id_op, "sku": sku, "intento": intento},
+                        )
+
+                ultimo_error_tx = None
+                break
+            except Exception as e_tx:
+                ultimo_error_tx = e_tx
+                span.set_resultado(
+                    "ESCRITURA_FALLIDA",
+                    tipo_error=type(e_tx).__name__,
+                    mensaje_error=str(e_tx),
+                    detalle={"id_operacion": id_op, "sku": sku, "intento": intento, "incremento_inventario": 0},
+                )
+        if ultimo_error_tx is not None and intento < max_reintentos:
+            time.sleep(0.1 * (2 ** (intento - 1)))
+
+    return resultado_tx, ultimo_error_tx, intentos_realizados
+
+
 def _snapshot_existe(snapshot: Any) -> bool:
     """Comprueba de forma segura si un DocumentSnapshot existe (compatible con mocks)."""
     if snapshot is None:
         return False
     prop = getattr(snapshot, "exists", False)
     return isinstance(prop, bool) and prop is True
+
+
+def _aplicar_resultado_en_span(
+    span: Any,
+    res: Any,
+    cantidad_solicitada: int = 0,
+    operacion: str = "escritura",
+) -> None:
+    """
+    Registra duración, intento, identidad de operación y resultado clasificado en el span:
+    MOVIMIENTO_APLICADO | MOVIMIENTO_YA_APLICADO | ESCRITURA_FALLIDA | REINTENTO_EXITOSO.
+    Un movimiento ya aplicado nunca se cuenta como nuevo incremento de inventario ni como error.
+    """
+    if not isinstance(res, dict):
+        span.set_resultado(
+            "ESCRITURA_FALLIDA",
+            tipo_error="RESPUESTA_INVALIDA",
+            mensaje_error="La herramienta de escritura no retornó un diccionario válido.",
+            detalle={"operacion": operacion, "incremento_inventario": 0},
+        )
+        return
+
+    id_op = res.get("id_operacion") or res.get("clave_equivalencia") or res.get("id_auditoria")
+    intento = int(res.get("numero_intento") or 1)
+    span.numero_intento = intento
+    sku = res.get("sku") or res.get("sku_homologado")
+    detalle_base = {
+        "id_operacion": id_op,
+        "sku": sku,
+        "operacion": operacion,
+        "intento": intento,
+        "ya_aplicado": bool(res.get("ya_aplicado")),
+    }
+
+    if res.get("exito") is False:
+        tipo_err, msg_err = inspeccionar_error_diccionario(res)
+        detalle_base["incremento_inventario"] = 0
+        span.set_resultado(
+            "ESCRITURA_FALLIDA",
+            tipo_error=tipo_err or "ESCRITURA_FALLIDA",
+            mensaje_error=msg_err or res.get("mensaje"),
+            detalle=detalle_base,
+        )
+        return
+
+    if res.get("ya_aplicado") is True:
+        detalle_base["incremento_inventario"] = 0
+        span.set_resultado(
+            "MOVIMIENTO_YA_APLICADO",
+            tipo_error=None,
+            mensaje_error=None,
+            detalle=detalle_base,
+        )
+        return
+
+    inc_real = int(cantidad_solicitada or 0)
+    detalle_base["incremento_inventario"] = inc_real
+    resultado_ok = "REINTENTO_EXITOSO" if intento > 1 else "MOVIMIENTO_APLICADO"
+    span.set_resultado(
+        resultado_ok,
+        tipo_error=None,
+        mensaje_error=None,
+        detalle=detalle_base,
+    )
 
 
 @tool
@@ -165,6 +313,45 @@ def actualizar_stock_y_costo(
     Returns:
         dict: Resultado de la operación con 'exito', 'ya_aplicado', 'id_operacion' y stock resultante.
     """
+    id_op_ini = _resolver_id_operacion(
+        id_operacion=id_operacion,
+        proveedor=proveedor,
+        folio_factura=folio_factura,
+        linea_id=linea_id,
+    )
+    with registrar_operacion(
+        etapa="tool_actualizar_stock",
+        detalle_inicial={"sku": sku, "id_operacion": id_op_ini},
+    ) as span:
+        res = _actualizar_stock_y_costo_impl(
+            sku=sku,
+            cantidad=cantidad,
+            nuevo_costo=nuevo_costo,
+            nuevo_precio_venta=nuevo_precio_venta,
+            folio_factura=folio_factura,
+            proveedor=proveedor,
+            linea_id=linea_id,
+            id_operacion=id_operacion,
+        )
+        _aplicar_resultado_en_span(
+            span,
+            res,
+            cantidad_solicitada=int(cantidad or 0),
+            operacion="actualizar_stock",
+        )
+        return res
+
+
+def _actualizar_stock_y_costo_impl(
+    sku,
+    cantidad,
+    nuevo_costo,
+    nuevo_precio_venta=None,
+    folio_factura=None,
+    proveedor=None,
+    linea_id=None,
+    id_operacion=None,
+):
     try:
         productos_ref = get_productos_collection()
         doc_ref = productos_ref.document(sku)
@@ -236,6 +423,8 @@ def actualizar_stock_y_costo(
             else None
         )
 
+        intentos_realizados = 1
+
         # Camino 1: Transacción atómica real en Firestore (stock + movimiento juntos)
         if isinstance(transaccion, FirestoreTransaction):
             @firestore.transactional
@@ -256,20 +445,16 @@ def actualizar_stock_y_costo(
                 return datos, plan
 
             max_reintentos = 3
-            ultimo_error_tx = None
-            datos_actuales = None
-            plan = None
-
-            for intento in range(1, max_reintentos + 1):
-                try:
-                    tx_activa = cliente_db.transaction() if intento > 1 else transaccion
-                    datos_actuales, plan = _ejecutar_tx(tx_activa)
-                    ultimo_error_tx = None
-                    break
-                except Exception as e_tx:
-                    ultimo_error_tx = e_tx
-                    if intento < max_reintentos:
-                        time.sleep(0.1 * (2 ** (intento - 1)))
+            res_tx, ultimo_error_tx, intentos_realizados = _ejecutar_con_reintentos_tx(
+                cliente_db=cliente_db,
+                transaccion_inicial=transaccion,
+                fn_tx=_ejecutar_tx,
+                sku=sku,
+                id_op=id_op,
+                max_reintentos=max_reintentos,
+                operacion_desc="actualizar_stock",
+            )
+            datos_actuales, plan = res_tx if (ultimo_error_tx is None and isinstance(res_tx, tuple)) else (None, None)
 
             if ultimo_error_tx is not None:
                 # JAMÁS degradar a escritura directa no atómica: se conserva la transacción
@@ -278,6 +463,7 @@ def actualizar_stock_y_costo(
                     "exito": False,
                     "error_transaccional": True,
                     "id_operacion": id_op,
+                    "numero_intento": intentos_realizados,
                     "error": str(ultimo_error_tx),
                     "mensaje": (
                         f"Error transaccional al actualizar stock de '{sku}' tras {max_reintentos} "
@@ -291,6 +477,7 @@ def actualizar_stock_y_costo(
                 return {
                     "exito": False,
                     "id_operacion": id_op,
+                    "numero_intento": 1,
                     "mensaje": f"No se encontró el producto con SKU '{sku}' para actualizar.",
                 }
             mov_snap = mov_ref.get() if mov_ref is not None else None
@@ -305,6 +492,7 @@ def actualizar_stock_y_costo(
             return {
                 "exito": False,
                 "id_operacion": id_op,
+                "numero_intento": intentos_realizados,
                 "mensaje": f"No se encontró el producto con SKU '{sku}' para actualizar.",
             }
 
@@ -323,6 +511,7 @@ def actualizar_stock_y_costo(
             "exito": True,
             "ya_aplicado": plan["ya_aplicado"],
             "id_operacion": id_op,
+            "numero_intento": intentos_realizados,
             "sku": sku,
             "nombre": datos_actuales.get("nombre", sku),
             "stock_anterior": stock_anterior,
@@ -335,6 +524,7 @@ def actualizar_stock_y_costo(
         return {
             "exito": False,
             "id_operacion": _limpiar_campo(id_operacion),
+            "numero_intento": 1,
             "error": str(e),
             "mensaje": f"Error al actualizar stock de '{sku}': {e}",
         }
@@ -380,6 +570,57 @@ def registrar_nuevo_producto(
     Returns:
         dict: Resultado de la operación con 'exito', 'ya_aplicado', 'id_operacion' y mensaje.
     """
+    id_op_ini = _resolver_id_operacion(
+        id_operacion=id_operacion,
+        proveedor=proveedor,
+        folio_factura=folio_factura,
+        linea_id=linea_id,
+    )
+    with registrar_operacion(
+        etapa="tool_registrar_producto",
+        detalle_inicial={"sku": sku, "id_operacion": id_op_ini},
+    ) as span:
+        res = _registrar_nuevo_producto_impl(
+            sku=sku,
+            nombre=nombre,
+            marca=marca,
+            categoria=categoria,
+            subcategoria=subcategoria,
+            formato=formato,
+            precio_costo=precio_costo,
+            precio_venta=precio_venta,
+            stock_inicial=stock_inicial,
+            stock_minimo=stock_minimo,
+            folio_factura=folio_factura,
+            proveedor=proveedor,
+            linea_id=linea_id,
+            id_operacion=id_operacion,
+        )
+        _aplicar_resultado_en_span(
+            span,
+            res,
+            cantidad_solicitada=int(stock_inicial or 0),
+            operacion="crear_producto",
+        )
+        return res
+
+
+def _registrar_nuevo_producto_impl(
+    sku,
+    nombre,
+    marca,
+    categoria,
+    subcategoria,
+    formato,
+    precio_costo,
+    precio_venta,
+    stock_inicial,
+    stock_minimo=6,
+    folio_factura=None,
+    proveedor=None,
+    linea_id=None,
+    id_operacion=None,
+):
     try:
         productos_ref = get_productos_collection()
         doc_ref = productos_ref.document(sku)
@@ -449,6 +690,8 @@ def registrar_nuevo_producto(
             else None
         )
 
+        intentos_realizados = 1
+
         if isinstance(transaccion, FirestoreTransaction):
             @firestore.transactional
             def _ejecutar_tx_crear(tx):
@@ -471,25 +714,22 @@ def registrar_nuevo_producto(
                 return "CREADO"
 
             max_reintentos = 3
-            ultimo_error_tx = None
-            estado_creacion = None
-
-            for intento in range(1, max_reintentos + 1):
-                try:
-                    tx_activa = cliente_db.transaction() if intento > 1 else transaccion
-                    estado_creacion = _ejecutar_tx_crear(tx_activa)
-                    ultimo_error_tx = None
-                    break
-                except Exception as e_tx:
-                    ultimo_error_tx = e_tx
-                    if intento < max_reintentos:
-                        time.sleep(0.1 * (2 ** (intento - 1)))
+            estado_creacion, ultimo_error_tx, intentos_realizados = _ejecutar_con_reintentos_tx(
+                cliente_db=cliente_db,
+                transaccion_inicial=transaccion,
+                fn_tx=_ejecutar_tx_crear,
+                sku=sku,
+                id_op=id_op,
+                max_reintentos=max_reintentos,
+                operacion_desc="crear_producto",
+            )
 
             if ultimo_error_tx is not None:
                 return {
                     "exito": False,
                     "error_transaccional": True,
                     "id_operacion": id_op,
+                    "numero_intento": intentos_realizados,
                     "error": str(ultimo_error_tx),
                     "mensaje": (
                         f"Error transaccional al crear producto '{sku}' tras {max_reintentos} "
@@ -520,6 +760,7 @@ def registrar_nuevo_producto(
                 "exito": True,
                 "ya_aplicado": True,
                 "id_operacion": id_op,
+                "numero_intento": intentos_realizados,
                 "sku": sku,
                 "nombre": nombre,
                 "stock_inicial": stock_inicial,
@@ -531,6 +772,7 @@ def registrar_nuevo_producto(
                 "exito": False,
                 "ya_aplicado": False,
                 "id_operacion": id_op,
+                "numero_intento": intentos_realizados,
                 "mensaje": f"El producto con SKU '{sku}' ya existe en el catálogo.",
             }
 
@@ -538,6 +780,7 @@ def registrar_nuevo_producto(
             "exito": True,
             "ya_aplicado": False,
             "id_operacion": id_op,
+            "numero_intento": intentos_realizados,
             "sku": sku,
             "nombre": nombre,
             "stock_inicial": stock_inicial,
@@ -547,6 +790,7 @@ def registrar_nuevo_producto(
         return {
             "exito": False,
             "id_operacion": _limpiar_campo(id_operacion),
+            "numero_intento": 1,
             "error": str(e),
             "mensaje": f"Error al registrar producto '{sku}': {e}",
         }
@@ -576,35 +820,65 @@ def registrar_auditoria_factura(
     Returns:
         dict: Diccionario con el resultado de la operación, incluyendo el ID de auditoría y mensaje.
     """
-    historial_ref = get_historial_collection()
-
-    items_ordenados = sorted(
-        list(items_procesados or []),
-        key=lambda x: x.get("linea_id", 10**6) if isinstance(x, dict) else 10**6,
-    )
-
-    registro = {
-        "folio": str(folio),
-        "proveedor": str(proveedor),
-        "total_items": total_items,
-        "items": items_ordenados,
-        "estado": estado,
-        "fecha_procesamiento": firestore.SERVER_TIMESTAMP,
-    }
-
     aud_previa = _limpiar_campo(auditoria_id_existente)
-    if aud_previa:
-        historial_ref.document(aud_previa).set(registro)
-        id_registro = aud_previa
-    else:
-        doc_ref = historial_ref.add(registro)
-        id_registro = doc_ref[1].id
+    id_op_aud = aud_previa or (
+        f"{_normalizar_segmento_id(proveedor, 'SIN_PROVEEDOR')}::"
+        f"{_normalizar_segmento_id(folio, 'SIN_FOLIO')}::AUDITORIA"
+    )
+    max_reintentos = 2
 
-    return {
-        "exito": True,
-        "id_auditoria": id_registro,
-        "mensaje": f"Auditoría de factura folio '{folio}' guardada con ID: {id_registro} ({estado}).",
-    }
+    with registrar_operacion(
+        etapa="tool_registrar_auditoria",
+        detalle_inicial={"folio": folio, "estado": estado, "id_operacion": id_op_aud},
+    ) as span:
+        items_ordenados = sorted(
+            list(items_procesados or []),
+            key=lambda x: x.get("linea_id", 10**6) if isinstance(x, dict) else 10**6,
+        )
+        registro = {
+            "folio": str(folio),
+            "proveedor": str(proveedor),
+            "total_items": total_items,
+            "items": items_ordenados,
+            "estado": estado,
+            "fecha_procesamiento": firestore.SERVER_TIMESTAMP,
+        }
+
+        ultimo_err: Optional[Exception] = None
+        for intento in range(1, max_reintentos + 1):
+            try:
+                historial_ref = get_historial_collection()
+                if aud_previa:
+                    historial_ref.document(aud_previa).set(registro)
+                    id_registro = aud_previa
+                else:
+                    doc_ref = historial_ref.add(registro)
+                    id_registro = doc_ref[1].id
+
+                res = {
+                    "exito": True,
+                    "ya_aplicado": False,
+                    "id_operacion": id_op_aud,
+                    "id_auditoria": id_registro,
+                    "numero_intento": intento,
+                    "mensaje": f"Auditoría de factura folio '{folio}' guardada con ID: {id_registro} ({estado}).",
+                }
+                _aplicar_resultado_en_span(span, res, cantidad_solicitada=0, operacion="auditoria")
+                return res
+            except Exception as e:
+                ultimo_err = e
+                if intento < max_reintentos:
+                    time.sleep(0.05)
+
+        res_err = {
+            "exito": False,
+            "id_operacion": id_op_aud,
+            "numero_intento": max_reintentos,
+            "error": str(ultimo_err),
+            "mensaje": f"Error al guardar auditoría de factura '{folio}': {ultimo_err}",
+        }
+        _aplicar_resultado_en_span(span, res_err, cantidad_solicitada=0, operacion="auditoria")
+        return res_err
 
 
 def normalizar_texto_equivalencia(valor: Any) -> str:
@@ -651,45 +925,80 @@ def guardar_equivalencia_proveedor(
         origen (str, optional): Fuente de la aprobación (default 'APROBACION_HUMANA').
 
     Returns:
-        dict: Resultado con 'exito', 'clave_equivalencia' y mensaje.
+        dict: Resultado con 'exito', 'clave_equivalencia', 'ya_aplicado' y mensaje.
     """
     sku_limpio = _limpiar_campo(sku)
     clave = construir_clave_equivalencia(proveedor, glosa)
-    if not clave or not sku_limpio:
-        return {
-            "exito": False,
-            "clave_equivalencia": None,
-            "mensaje": "No se puede guardar equivalencia sin una glosa legible y un SKU válido.",
-        }
 
-    try:
-        equivalencias_ref = get_equivalencias_collection()
-        prov_norm = normalizar_texto_equivalencia(proveedor) or "SIN_PROVEEDOR"
-        glosa_norm = normalizar_texto_equivalencia(glosa)
+    with registrar_operacion(
+        etapa="tool_guardar_equivalencia",
+        detalle_inicial={"proveedor": proveedor, "sku": sku_limpio, "id_operacion": clave},
+    ) as span:
+        if not clave or not sku_limpio:
+            res_inval = {
+                "exito": False,
+                "ya_aplicado": False,
+                "id_operacion": clave,
+                "clave_equivalencia": None,
+                "mensaje": "No se puede guardar equivalencia sin una glosa legible y un SKU válido.",
+            }
+            _aplicar_resultado_en_span(span, res_inval, cantidad_solicitada=0, operacion="guardar_equivalencia")
+            return res_inval
 
-        registro = {
-            "clave_equivalencia": clave,
-            "proveedor": _limpiar_campo(proveedor) or "SIN_PROVEEDOR",
-            "proveedor_normalizado": prov_norm,
-            "glosa_original": str(glosa).strip(),
-            "glosa_normalizada": glosa_norm,
-            "formato": _limpiar_campo(formato),
-            "sku_homologado": sku_limpio,
-            "origen": origen,
-            "actualizado_en": firestore.SERVER_TIMESTAMP,
-        }
-        equivalencias_ref.document(clave).set(registro)
-        return {
-            "exito": True,
-            "clave_equivalencia": clave,
-            "sku_homologado": sku_limpio,
-            "mensaje": f"Equivalencia aprendida guardada: ('{prov_norm}', '{glosa_norm}') -> '{sku_limpio}'.",
-        }
-    except Exception as e:
-        return {
-            "exito": False,
-            "clave_equivalencia": clave,
-            "error": str(e),
-            "mensaje": f"No se pudo guardar la equivalencia en Firestore: {e}",
-        }
+        try:
+            equivalencias_ref = get_equivalencias_collection()
+            prov_norm = normalizar_texto_equivalencia(proveedor) or "SIN_PROVEEDOR"
+            glosa_norm = normalizar_texto_equivalencia(glosa)
+            doc_eq = equivalencias_ref.document(clave)
+
+            ya_aplicado = False
+            try:
+                prev_snap = doc_eq.get()
+                if _snapshot_existe(prev_snap):
+                    datos_prev = prev_snap.to_dict() or {}
+                    if datos_prev.get("sku_homologado") == sku_limpio:
+                        ya_aplicado = True
+            except Exception:
+                ya_aplicado = False
+
+            if not ya_aplicado:
+                registro = {
+                    "clave_equivalencia": clave,
+                    "proveedor": _limpiar_campo(proveedor) or "SIN_PROVEEDOR",
+                    "proveedor_normalizado": prov_norm,
+                    "glosa_original": str(glosa).strip(),
+                    "glosa_normalizada": glosa_norm,
+                    "formato": _limpiar_campo(formato),
+                    "sku_homologado": sku_limpio,
+                    "origen": origen,
+                    "actualizado_en": firestore.SERVER_TIMESTAMP,
+                }
+                doc_eq.set(registro)
+
+            res = {
+                "exito": True,
+                "ya_aplicado": ya_aplicado,
+                "id_operacion": clave,
+                "clave_equivalencia": clave,
+                "sku_homologado": sku_limpio,
+                "numero_intento": 1,
+                "mensaje": (
+                    f"Equivalencia ('{prov_norm}', '{glosa_norm}') -> '{sku_limpio}' ya estaba aplicada previamente."
+                    if ya_aplicado
+                    else f"Equivalencia aprendida guardada: ('{prov_norm}', '{glosa_norm}') -> '{sku_limpio}'."
+                ),
+            }
+            _aplicar_resultado_en_span(span, res, cantidad_solicitada=0, operacion="guardar_equivalencia")
+            return res
+        except Exception as e:
+            res_err = {
+                "exito": False,
+                "id_operacion": clave,
+                "clave_equivalencia": clave,
+                "numero_intento": 1,
+                "error": str(e),
+                "mensaje": f"No se pudo guardar la equivalencia en Firestore: {e}",
+            }
+            _aplicar_resultado_en_span(span, res_err, cantidad_solicitada=0, operacion="guardar_equivalencia")
+            return res_err
 
