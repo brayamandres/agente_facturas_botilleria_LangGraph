@@ -1,0 +1,16 @@
+﻿============================================================================================
+ COMPARACIÓN DE EVALUACIONES: Base='1.0.0-base' vs Modificada='2.0.0'
+============================================================================================
+INDICADOR                | BASE                         | MODIFICADA                   | DELTA
+--------------------------------------------------------------------------------------------
+Precisión automática     | 80.0% (8/10)                 | 100.0% (12/12)               | +20.00%
+Cobertura automática     | 38.5% (10/26)                | 46.2% (12/26)                | +7.69%
+Consistencia             | 100.0% (26/26 obs en 13 grupos) | 100.0% (26/26 obs en 13 grupos) | +0.00%
+Frecuencia de errores    | 2.68% (10/373)               | 2.70% (10/371)               | +0.02%
+Latencia                 | 294.1 ms prom | p95=716.0 ms (n=14) | 358.2 ms prom | p95=1027.5 ms (n=14) | +64.1 ms
+Recursos                 | tokens=6672 tokens (24 llamadas con uso) | llamadas_ia=85/373 | mem=494.68 MiB pico (n=373) | tokens=12132 tokens (36 llamadas con uso) | llamadas_ia=85/371 | mem=495.12 MiB pico (n=371) | no disponible
+Intervención humana      | 61.5% (16/26)                | 53.8% (14/26)                | -7.69%
+--------------------------------------------------------------------------------------------
+Atribución de fallos (Base):       recup=0, modelo=2, total=4
+Atribución de fallos (Modificada): recup=0, modelo=0, total=0
+============================================================================================

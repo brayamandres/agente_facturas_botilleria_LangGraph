@@ -35,9 +35,10 @@ Thumbs.db
 # Carpeta de imagenes optimizadas
 optimizado/
 
-# Ignora imagenes agregadas, menos la factura1.png
-!factura1.png
+# Ignora imagenes agregadas, menos los fixtures de evaluacion en data/
 *.png
 *.jpg
+!data/factura1.png
+!data/a.jpg
 
 CONTINUIDAD_Y_MEMORIA.md

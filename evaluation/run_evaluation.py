@@ -768,6 +768,8 @@ def ejecutar_suite_evaluacion(
                 saver.close()
             elif hasattr(saver, "_conn"):
                 saver._conn.close()
+            elif hasattr(saver, "conn"):
+                saver.conn.close()
 
 
 def main() -> None:

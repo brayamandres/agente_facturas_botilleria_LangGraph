@@ -13,3 +13,6 @@ pillow
 python-dotenv
 colorist
 psutil
+streamlit
+pandas
+plotly

@@ -191,12 +191,57 @@ El historial distingue resultados como `COMPLETADO`, `COMPLETADO_CON_ERRORES`, `
 
 El módulo `src/observability/` registra de manera separada respecto de `data/checkpoints.sqlite` la telemetría de ejecuciones, eventos con cronómetro `time.perf_counter()` y evaluaciones en `data/observability.sqlite`:
 
-* `events.py`: inicio, fin, duración, tokens, memoria RSS, errores y reintentos (`parent_event_id` y `secuencia`).
-* `storage.py`: persistencia SQLite independiente y reconstrucción ordenada por `run_id` y `thread_id`.
-* `metrics.py`: precisión por escenario, consistencia intra-glosa, frecuencia de errores, latencia (`p50`/`p95`/`p99`) y consumo de recursos.
-* `privacy.py`: sanitización automática de RUTs, correos, teléfonos, tarjetas, rutas locales de usuario y credenciales antes de guardar o trazar.
+* `events.py`: inicio, fin, duración, tokens, memoria RSS, errores y reintentos (`parent_event_id` y `secuencia`), separando el tiempo de espera humana (`espera_humana_ms`) de la latencia de cómputo.
+* `storage.py`: persistencia SQLite independiente, reconstrucción ordenada por `run_id` / `thread_id` y política de retención automática (`aplicar_politica_retencion()`, ejecutada al iniciar `main.py`).
+* `metrics.py`: precisión por escenario, cobertura automática, consistencia intra-caso, frecuencia de errores, atribución de fallos, latencia (`p50`/`p95`/`p99`) y consumo de recursos.
+* `privacy.py`: sanitización automática de RUTs, correos, teléfonos, tarjetas (Luhn), rutas locales de usuario y credenciales antes de guardar en SQLite o trazar en LangSmith.
+
+Variables de entorno adicionales de observabilidad (ver `.env.example`):
+
+| Variable | Valor por defecto | Uso |
+| --- | --- | --- |
+| `OBSERVABILITY_ENABLED` | `true` | Activa o desactiva la telemetría local en SQLite. |
+| `OBSERVABILITY_DB_PATH` | `data/observability.sqlite` | Ruta de la base analítica local. |
+| `SYSTEM_VERSION` | `2.0.0` | Etiqueta de versión registrada en cada ejecución. |
+| `OBSERVABILITY_ENV` | `desarrollo` | Entorno (`desarrollo`, `evaluacion` o `produccion`). |
+| `OBSERVABILITY_RETENTION_DAYS` | `90` | Días máximos de retención antes de depurar registros antiguos. |
+| `OBSERVABILITY_MAX_RECORDS` | `50000` | Límite máximo de eventos/ejecuciones retenidos en SQLite. |
+| `TEST_MODE` / `OBSERVABILITY_TEST_DB_PATH` | `false` / `data/observability_test.sqlite` | Aísla la base en pruebas y desactiva trazado externo. |
 
 Para activar además LangSmith, configura una clave válida y cambia `LANGCHAIN_TRACING_V2=true` en `.env`. Sin esa combinación, `src/config.py` desactiva el tracing externo. Las trazas de las invocaciones instrumentadas se consultan en el proyecto indicado por `LANGCHAIN_PROJECT`.
+
+### Dashboard visual de monitoreo (`dashboard.py`)
+
+El proyecto incluye un dashboard interactivo construido con **Streamlit y Plotly** que lee directamente `data/observability_eval.sqlite` y `data/observability.sqlite` sin modificar datos ni consultar servicios externos:
+
+```powershell
+.\.venv\Scripts\streamlit.exe run dashboard.py
+```
+
+El dashboard se abre en `http://localhost:8501` y ofrece filtros por base SQLite, versión y escenario, tarjetas KPI de los 7 indicadores y 5 pestañas:
+1. **Precisión y Errores:** precisión por escenario, atribución de fallos, errores por etapa/tipo, reintentos y escrituras idempotentes.
+2. **Latencia y Cuellos de Botella:** percentiles (`p50`/`p95`/`p99`), latencia acumulada por etapa, top-3 cuellos de botella y espera humana separada.
+3. **Recursos y Privacidad:** tokens entrada/salida por modelo, memoria RSS/delta y auditoría de datos sensibles filtrados.
+4. **Comparación de Versiones:** contraste lado a lado con deltas entre dos versiones registradas.
+5. **Inspector de Trazas:** reconstrucción cronológica completa por `run_id`, gráfico de duración por paso y continuidad de sesión (`thread_id`).
+
+### Pruebas automatizadas y evaluación controlada
+
+Para validar el sistema sin modificar Firestore ni consumir cuotas de API externas:
+
+```powershell
+# 1. Ejecutar las 10 pruebas automatizadas de observabilidad y flujo E2E
+.\.venv\Scripts\python.exe tests\test_observability.py
+
+# 2. Ejecutar la suite controlada (7 escenarios, 2 repeticiones) para versión base y actual
+.\.venv\Scripts\python.exe evaluation\run_evaluation.py --version 1.0.0-base --perfil base --repeticiones 2
+.\.venv\Scripts\python.exe evaluation\run_evaluation.py --version 2.0.0 --perfil actual --repeticiones 2
+
+# 3. Comparar ambas versiones con denominadores explícitos y atribución de fallos
+.\.venv\Scripts\python.exe evaluation\compare_runs.py --base 1.0.0-base --modificada 2.0.0
+```
+
+Los resultados de referencia, el boceto de diseño de observabilidad/dashboard y los hallazgos documentados se encuentran en la carpeta `evidencias/`.
 
 ## Escenarios para comprobar el funcionamiento
 
@@ -218,10 +263,22 @@ Para conservar evidencia, registra los datos de entrada, el inventario antes y d
 
 ```text
 .
-├── main.py                         # Menú y ejecución de sesiones
+├── main.py                         # Menú CLI, ejecución de sesiones y retención automática
+├── dashboard.py                    # Dashboard interactivo de observabilidad (Streamlit + Plotly)
 ├── requirements.txt                # Dependencias
 ├── .env.example                    # Variables de configuración de ejemplo
-├── data/                           # Imágenes y SQLite local generado al ejecutar
+├── data/                           # Imágenes de prueba (factura1.png, a.jpg) y SQLite local
+├── evaluation/
+│   ├── cases.csv                   # 7 escenarios con variabilidad de datos
+│   ├── expected_items.csv          # Verdad de referencia (ground truth) por línea
+│   ├── run_evaluation.py           # Ejecutor aislado de evaluación controlada
+│   └── compare_runs.py             # Comparador de métricas entre versiones
+├── evidencias/
+│   ├── diseno_observabilidad_y_dashboard.md  # Boceto de arquitectura de observabilidad y dashboard
+│   ├── analisis_hallazgos_y_pruebas.md       # Evidencia de pruebas y hallazgos en trazas
+│   └── comparacion_1.0.0_vs_2.0.0.txt        # Salida tabulada de compare_runs.py
+├── tests/
+│   └── test_observability.py       # 10 pruebas automatizadas de observabilidad, privacidad y E2E
 ├── src/
 │   ├── config.py                   # Rutas, modelos y configuración
 │   ├── agent/
@@ -238,7 +295,7 @@ Para conservar evidencia, registra los datos de entrada, el inventario antes y d
 │   │   └── seed_data.json          # Datos de los 40 productos iniciales
 │   ├── observability/
 │   │   ├── events.py               # Registro de duración (perf_counter), tokens, memoria y errores
-│   │   ├── storage.py              # Almacenamiento SQLite (observability.sqlite) y reconstrucción
+│   │   ├── storage.py              # Almacenamiento SQLite (observability.sqlite), retención y trazas
 │   │   ├── metrics.py              # Precisión, consistencia, errores, latencia y recursos
 │   │   └── privacy.py              # Filtrado y enmascaramiento de PII y credenciales
 │   └── tools/
@@ -257,3 +314,7 @@ Google. (s. f.). *[Search with vector embeddings](https://firebase.google.com/do
 LangChain. (s. f.-a). *[LangGraph overview](https://docs.langchain.com/oss/python/langgraph/overview)*.
 
 LangChain. (s. f.-b). *[Persistence](https://docs.langchain.com/oss/python/langgraph/persistence)*.
+
+Plotly Technologies Inc. (s. f.). *[Plotly Open Source Graphing Library for Python](https://plotly.com/python/)*.
+
+Streamlit. (s. f.). *[Streamlit documentation](https://docs.streamlit.io/)*.

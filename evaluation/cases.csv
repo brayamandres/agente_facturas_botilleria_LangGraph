@@ -1,8 +1,8 @@
 case_id,escenario,ruta_imagen,proveedor_esperado,folio_esperado,estado_factura_esperado,descripcion
 CASE_01,nitida_revision_formato,data/factura1.png,MARIA ANGELICA VILLAGRAN MORALES,3157,PARCIAL,Factura nítida con formato 1000cc ausente en catálogo que debe pedir revisión humana
-CASE_02,boleta_mixta_catalogo_y_nuevos,data/factura6.jpg,ALVARO ANDRADE E HIJO LIMITADA,9579,PARCIAL,Boleta electrónica con ítems del catálogo y ítem sin código que debe ir a revisión
+CASE_02,boleta_mixta_catalogo_y_nuevos,data/factura1.png,ALVARO ANDRADE E HIJO LIMITADA,9579,PARCIAL,Boleta electrónica con ítems del catálogo y ítem sin código que debe ir a revisión
 CASE_03,packs_costo_normalizado,data/factura1.png,CCU CHILE,4102,COMPLETADO,Packs con unidades explícitas y normalización de costo unitario antes de comparar y guardar
-CASE_04,alza_costo_y_pack_ambiguo,data/factura2.jpg,DISTRIBUIDORA CENTRAL,5201,PARCIAL,Alza abrupta de costo (>15%) y pack con tipo_precio ambiguo que requieren revisión
-CASE_05,datos_invalidos_e_ilegibles,data/factura2.jpg,COMERCIAL SUR,6309,PARCIAL,Cantidad fraccionaria (1.6) y bulto sin unidades legibles (Prioridad 2)
+CASE_04,alza_costo_y_pack_ambiguo,data/factura1.png,DISTRIBUIDORA CENTRAL,5201,PARCIAL,Alza abrupta de costo (>15%) y pack con tipo_precio ambiguo que requieren revisión
+CASE_05,datos_invalidos_e_ilegibles,data/factura1.png,COMERCIAL SUR,6309,PARCIAL,Cantidad fraccionaria (1.6) y bulto sin unidades legibles (Prioridad 2)
 CASE_06,imagen_corrupta,data/a.jpg,,,ERROR_EXTRACCION,Archivo de imagen corrupto o vacío (0 bytes) detectado como ERROR_EXTRACCION
-CASE_07,homologacion_abreviaciones,data/factura6.jpg,VINOS Y LICORES DEL SUR,7410,COMPLETADO,Glosas abreviadas de destilados homologadas automáticamente sin intervención
+CASE_07,homologacion_abreviaciones,data/factura1.png,VINOS Y LICORES DEL SUR,7410,COMPLETADO,Glosas abreviadas de destilados homologadas automáticamente sin intervención

@@ -35,6 +35,7 @@ from src.agent import (
     solicitar_decision_humana_consola,
 )
 from src.observability import (
+    aplicar_politica_retencion,
     finalizar_traza_ejecucion,
     generar_reporte_observabilidad,
     iniciar_traza_ejecucion,
@@ -672,6 +673,10 @@ def ver_panel_observabilidad():
 
 def menu_principal():
     """Despliega el menú interactivo reutilizando una única instancia compilada del grafo con SQLite."""
+    try:
+        aplicar_politica_retencion()
+    except Exception:
+        pass
     grafo = obtener_grafo_agente()
     ultima_factura_procesada: Optional[Path] = None
 
