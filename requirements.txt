@@ -12,5 +12,4 @@ groq
 pillow
 python-dotenv
 colorist
-
-colorist
+psutil

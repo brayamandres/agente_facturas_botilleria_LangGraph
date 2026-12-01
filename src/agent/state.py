@@ -18,8 +18,13 @@ class AgentState(TypedDict, total=False):
     Returns:
         AgentState: Diccionario tipado que representa el estado del agente.
     """
-    # 1. Datos de entrada
+    # 1. Datos de entrada e identificadores de correlación de sesión (eventos extensos en observability.sqlite)
     ruta_imagen: str
+    thread_id: Optional[str]
+    run_id: Optional[str]
+    parent_run_id: Optional[str]
+    version_sistema: Optional[str]
+    escenario_ejecucion: Optional[str]
 
     # 2. Percepción y extracción multimodal (Gemini)
     datos_factura: Dict[str, Any]  # {'proveedor': str, 'numero_factura': str, 'items': list}

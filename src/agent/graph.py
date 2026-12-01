@@ -9,7 +9,8 @@ Implementa una Máquina de Estados Finita (StateGraph) con:
   mediante interrupt() y Command(resume=...) para continuidad efectiva ante interrupciones (IE3 e IE4).
 """
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Callable, Dict, List, Optional
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 from colorist import BgColor, green, yellow, red
@@ -18,8 +19,18 @@ import src.services.firebase as _firebase_svc
 import src.tools.query_tools as _query_tools_mod
 import src.tools.write_tools as _write_tools_mod
 from src.agent.state import AgentState
+from src.config import EMBEDDING_MODEL_NAME, OBSERVABILITY_ENV, SYSTEM_VERSION
 from src.services.checkpointer import get_sqlite_checkpointer
 from src.services.gemini import validar_esquema_extraccion
+from src.observability import (
+    diagnosticar_origen_fallo_homologacion,
+    finalizar_traza_ejecucion,
+    guardar_evaluacion,
+    iniciar_traza_ejecucion,
+    inspeccionar_error_diccionario,
+    obtener_contexto_observabilidad,
+    registrar_operacion,
+)
 from src.agent.planning_policy import (
     PrioridadPlanificacion,
     TABLA_POLITICA_PLANIFICACION,
@@ -167,6 +178,35 @@ def _obtener_campos_ilegibles(item: Dict[str, Any]) -> List[str]:
 _ESTADOS_LINEA_EXITOSA = {"AUTO_HOMOLOGADO", "ACTUALIZADO", "CREADO_NUEVO", "OMITIDO_POR_HUMANO"}
 
 
+def _resolver_ids_traza(
+    state: Dict[str, Any],
+    config: Optional[RunnableConfig] = None,
+    crear_si_falta: bool = False,
+) -> tuple[str, str]:
+    """Obtiene o inicializa `run_id` y `thread_id` para correlación de observabilidad."""
+    ctx = obtener_contexto_observabilidad()
+    cfg_dict = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+    thread_id = str(
+        cfg_dict.get("thread_id")
+        or state.get("thread_id")
+        or ctx.get("thread_id")
+        or "ejecucion-directa"
+    )
+    run_id = cfg_dict.get("run_id") or state.get("run_id") or ctx.get("run_id")
+    if not run_id and crear_si_falta:
+        run_id = iniciar_traza_ejecucion(
+            thread_id=thread_id,
+            ruta_imagen=state.get("ruta_imagen"),
+            version_sistema=state.get("version_sistema") or SYSTEM_VERSION,
+            entorno=OBSERVABILITY_ENV,
+            escenario=state.get("escenario_ejecucion") or "grafo_directo",
+            parent_run_id=state.get("parent_run_id"),
+        )
+    elif not run_id:
+        run_id = f"run_aislado_{thread_id[:12]}"
+    return str(run_id), thread_id
+
+
 def _obtener_identidad_linea(
     state: Dict[str, Any],
     item: Optional[Dict[str, Any]],
@@ -251,6 +291,7 @@ def construir_payload_intervencion(state: Dict[str, Any]) -> Dict[str, Any]:
         "confianza": confianza,
         "justificacion": decision.get("justificacion") or "",
         "alerta_precio": alerta,
+        "politica_planificacion": state.get("politica_planificacion"),
         "candidatos": list(state.get("candidatos_actuales") or []),
     }
 
@@ -785,7 +826,7 @@ def solicitar_decision_humana_consola(
 # 1. NODOS DEL GRAFO (Execution Nodes)
 # ============================================================================
 
-def node_extraer(state):
+def node_extraer(state, config=None):
     """
     Nodo 1: Invoca la herramienta multimodal para extraer encabezado e ítems desde la imagen,
     validando la respuesta contra el esquema Pydantic (encabezado, lista de ítems, cantidades y precios).
@@ -793,6 +834,9 @@ def node_extraer(state):
     """
     ruta_imagen = state["ruta_imagen"]
     respaldo_archivo = Path(ruta_imagen).name if ruta_imagen else None
+    run_id, thread_id = _resolver_ids_traza(state, config=config, crear_si_falta=True)
+    version_sistema = state.get("version_sistema") or SYSTEM_VERSION
+
     print(f"\n{BgColor.YELLOW}[Agente - Percepción]{BgColor.OFF} Extrayendo datos de la factura: '{ruta_imagen}'...")
 
     datos_factura_crudos = dict(extraer_factura_desde_imagen.invoke({"ruta_imagen": ruta_imagen}) or {})
@@ -808,10 +852,13 @@ def node_extraer(state):
         msg_error = f"ERROR DE EXTRACCIÓN: {motivo}"
         print(f"{BgColor.RED}[Agente - Error Extracción]{BgColor.OFF} {msg_error}")
         return {
+            "run_id": run_id,
+            "thread_id": thread_id,
+            "version_sistema": version_sistema,
             "datos_factura": datos_factura,
             "items_pendientes": [],
             "items_procesados": [],
-            "mensajes_bitacora": state.get("mensajes_bitacora", []) + [msg_error],
+            "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg_error],
             "estado_final": "ERROR_EXTRACCION",
         }
 
@@ -824,10 +871,13 @@ def node_extraer(state):
         )
         print(f"{BgColor.YELLOW}[Agente - Aviso Percepción]{BgColor.OFF} {msg_aviso}")
         return {
+            "run_id": run_id,
+            "thread_id": thread_id,
+            "version_sistema": version_sistema,
             "datos_factura": datos_factura,
             "items_pendientes": [],
             "items_procesados": [],
-            "mensajes_bitacora": state.get("mensajes_bitacora", []) + [msg_aviso],
+            "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg_aviso],
             "estado_final": "PENDIENTE_REVISION",
         }
 
@@ -852,22 +902,24 @@ def node_extraer(state):
     print(f" -> {msg}")
 
     return {
+        "run_id": run_id,
+        "thread_id": thread_id,
+        "version_sistema": version_sistema,
         "datos_factura": datos_factura,
         "items_pendientes": items,
         "items_procesados": [],
-        "mensajes_bitacora": state.get("mensajes_bitacora", []) + [msg],
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
         "estado_final": "EN_PROCESO",
     }
 
 
-def node_verificar_duplicidad(state):
+def node_verificar_duplicidad(state, config=None):
     """
     Nodo 2: Verifica en la memoria de largo plazo (Firestore) si la factura ya fue procesada.
     Si existe en estado COMPLETADO_CON_ERRORES (o PARCIAL/PENDIENTE_REVISION), conserva
     las líneas exitosas y filtra 'items_pendientes' para retomar únicamente las líneas fallidas o pendientes.
     """
     if state.get("estado_final") == "ERROR_EXTRACCION":
-        # En caso de fallo de extracción no hay datos consistentes para validar duplicidad en BD
         return {
             "es_duplicada": False,
             "estado_final": "ERROR_EXTRACCION",
@@ -981,7 +1033,7 @@ def node_verificar_duplicidad(state):
     return actualizacion
 
 
-def node_manejar_duplicada(state):
+def node_manejar_duplicada(state, config=None):
     """
     Nodo Alternativo: Detiene el flujo adaptativamente si la factura ya existe
     o si ocurrió un error de conexión/consulta al verificar duplicidad en Firestore.
@@ -991,20 +1043,20 @@ def node_manejar_duplicada(state):
         print(f"\n{BgColor.RED}[Agente - Error Control]{BgColor.OFF} {msg}")
         return {
             "estado_final": "ERROR",
-            "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+            "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
         }
 
     info = state.get("info_duplicada") or {}
-    msg = f"ADVERTENCIA: Proceso abortado para evitar duplicar stock. Factura folio '{state['datos_factura'].get('numero_factura')}' registrada el {info.get('fecha')}."
+    msg = f"ADVERTENCIA: Proceso abortado para evitar duplicar stock. Factura folio '{(state.get('datos_factura') or {}).get('numero_factura')}' registrada el {info.get('fecha')}."
     print(f"\n{BgColor.YELLOW}[Agente - Control]{BgColor.OFF} {msg}")
 
     return {
         "estado_final": "DUPLICADO_IGNORADO",
-        "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
     }
 
 
-def node_preparar_siguiente_item(state: AgentState) -> Dict[str, Any]:
+def node_preparar_siguiente_item(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
     """
     Nodo 3 (Loop): Toma el primer ítem de la lista de pendientes para su evaluación individual,
     asegurando su identidad de línea ('linea_id' e 'id_operacion') y validando las unidades por pack.
@@ -1014,7 +1066,8 @@ def node_preparar_siguiente_item(state: AgentState) -> Dict[str, Any]:
     restantes = pendientes[1:]
 
     identidad = _obtener_identidad_linea(state, item_actual)
-    item_actual["linea_id"] = identidad["linea_id"]
+    linea_id = identidad["linea_id"]
+    item_actual["linea_id"] = linea_id
     item_actual["id_operacion"] = identidad["id_operacion"]
 
     # Validación estricta de unidades por bulto/pack (no asumir 1 silenciosamente si es bulto ilegible)
@@ -1028,7 +1081,7 @@ def node_preparar_siguiente_item(state: AgentState) -> Dict[str, Any]:
     cant_txt = item_actual.get("cantidad")
     unid_txt = f"{unidades_pack} u/pack" if unidades_pack is not None else "ILEGIBLE (Bulto sin unidades)"
     msg = (
-        f"Iniciando evaluación de ítem [L{identidad['linea_id']}]: '{item_actual.get('nombre_glosa')}' "
+        f"Iniciando evaluación de ítem [L{linea_id}]: '{item_actual.get('nombre_glosa')}' "
         f"(Formato: {item_actual.get('formato')}, Cantidad: {cant_txt}, Unidades/Pack: {unid_txt})"
     )
     print(f"\n--- {msg} ---")
@@ -1041,11 +1094,11 @@ def node_preparar_siguiente_item(state: AgentState) -> Dict[str, Any]:
         "alerta_precio": None,
         "requiere_intervencion": False,
         "datos_intervencion_humana": None,
-        "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
     }
 
 
-def node_recuperar_candidatos(state):
+def node_recuperar_candidatos(state, config=None):
     """
     Nodo 4: Recuperación de memoria histórica de equivalencias aprobadas (proveedor + glosa -> SKU)
     y búsqueda semántica de los top 3 candidatos más similares en Firestore.
@@ -1061,7 +1114,7 @@ def node_recuperar_candidatos(state):
         print(f"{BgColor.YELLOW}[Agente - Retrieval Semántico]{BgColor.OFF} -> {msg}")
         return {
             "candidatos_actuales": [],
-            "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+            "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
         }
 
     # 1. Consultar primero la memoria de equivalencias aprobadas (proveedor + glosa -> SKU)
@@ -1090,7 +1143,7 @@ def node_recuperar_candidatos(state):
                 print(f"{BgColor.YELLOW}[Agente - Memoria Equivalencias]{BgColor.OFF} -> {msg}")
                 return {
                     "candidatos_actuales": [cand_aprobado],
-                    "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+                    "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
                 }
 
     # 2. Si no hay equivalencia aprendida vigente, ejecutar búsqueda vectorial Top 3
@@ -1103,11 +1156,11 @@ def node_recuperar_candidatos(state):
 
     return {
         "candidatos_actuales": candidatos,
-        "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
     }
 
 
-def node_razonar_homologacion(state):
+def node_razonar_homologacion(state, config=None):
     """
     Nodo 5: Si existe una equivalencia histórica aprobada la aplica directamente; de lo contrario,
     el LLM razona sobre abreviaciones y similitud con los candidatos recuperados.
@@ -1157,17 +1210,17 @@ def node_razonar_homologacion(state):
 
     return {
         "decision_actual": decision,
-        "mensajes_bitacora": state["mensajes_bitacora"] + [msg],
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [msg],
     }
 
 
-def node_evaluar_costo(state):
+def node_evaluar_costo(state, config=None):
     """
     Nodo 6: Normaliza el costo unitario individual (distinguiendo precio por pack vs unidad)
     y evalúa si existe variación abrupta de costo en comparación al histórico.
     """
     decision = state.get("decision_actual") or {}
-    item = state.get("item_actual") or {}
+    item = dict(state.get("item_actual") or {})
     sku = decision.get("sku_seleccionado")
 
     costo_actual = 0.0
@@ -1213,11 +1266,47 @@ def node_evaluar_costo(state):
             print(f" -> [AMBIGÜEDAD PACK] {res_costo.get('motivo')}")
 
     return {
+        "item_actual": item,
         "alerta_precio": alerta_precio,
     }
 
 
-def node_intervencion_humana(state):
+def node_planificar_item(state, config=None):
+    """
+    Nodo 6b: Evalúa explícitamente la Política de Planificación (IE5) para el ítem actual
+    y devuelve `politica_planificacion` y `mensajes_bitacora` en el estado para que
+    queden persistidos en checkpoints antes del borde condicional.
+    """
+    item = state.get("item_actual") or {}
+    decision = state.get("decision_actual") or {}
+    alerta = state.get("alerta_precio") or {}
+    campos_ilegibles = _obtener_campos_ilegibles(item)
+
+    eval_pol = evaluar_politica_evaluacion_item(
+        item=item,
+        decision=decision,
+        alerta=alerta,
+        campos_ilegibles=campos_ilegibles,
+    )
+    print(eval_pol["mensaje_formateado"])
+
+    politica_persistida = {
+        "prioridad": eval_pol.get("prioridad"),
+        "regla": eval_pol.get("regla"),
+        "accion": eval_pol.get("accion"),
+        "ruta_grafo": eval_pol.get("ruta_grafo"),
+        "detalle": eval_pol.get("detalle"),
+        "campos_ilegibles": list(campos_ilegibles),
+    }
+
+    return {
+        "politica_planificacion": politica_persistida,
+        "requiere_intervencion": eval_pol.get("ruta_grafo") == "intervencion_humana",
+        "mensajes_bitacora": list(state.get("mensajes_bitacora") or []) + [eval_pol["mensaje_formateado"]],
+    }
+
+
+def node_intervencion_humana(state, config=None):
     """
     Nodo 7: Human-in-the-Loop mediante el mecanismo nativo interrupt() de LangGraph.
 
@@ -1247,13 +1336,8 @@ def node_intervencion_humana(state):
     }
 
 
-def node_aplicar_cambios(state):
-    """
-    Nodo 8: Aplica las escrituras en Firestore (actualizar stock o crear nuevo producto).
-    - Envía siempre la identidad de operación ('id_operacion' = proveedor + folio + línea) a todas las escrituras.
-    - Multiplica 'cantidad' por 'unidades' (tamaño del pack) para sumar unidades individuales.
-    - Verifica 'resultado["exito"]' antes de registrar el estado del ítem.
-    """
+def _aplicar_cambios_interno(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Lógica operativa de escritura en Firestore para el nodo `node_aplicar_cambios`."""
     item = state.get("item_actual") or {}
     decision = state.get("decision_actual") or {}
     accion = state.get("datos_intervencion_humana")
@@ -1295,6 +1379,19 @@ def node_aplicar_cambios(state):
         "precio_factura_bruto": precio_factura_bruto,
         "tipo_precio": item.get("tipo_precio") or ("POR_PACK" if info_unid.get("es_pack") else "POR_UNIDAD"),
         "sku_homologado": None,
+        "propuesta_automatica": {
+            "sku_propuesto": decision.get("sku_seleccionado"),
+            "confianza": decision.get("confianza"),
+            "requiere_revision": decision.get("requiere_revision"),
+        },
+        "correccion_humana": (
+            {
+                "tipo_accion": accion.get("tipo_accion"),
+                "sku_confirmado": accion.get("sku"),
+            }
+            if isinstance(accion, dict)
+            else None
+        ),
         "estado": "PENDIENTE",
     }
     msg = ""
@@ -1463,10 +1560,25 @@ def node_aplicar_cambios(state):
     return {
         "items_procesados": items_actualizados,
         "mensajes_bitacora": bitacora,
+        "_registro_item": registro_item,
+        "_mensaje_op": msg,
     }
 
 
-def node_registrar_auditoria(state):
+def node_aplicar_cambios(state, config=None):
+    """
+    Nodo 8: Aplica las escrituras en Firestore (actualizar stock o crear nuevo producto).
+    - Envía siempre la identidad de operación ('id_operacion' = proveedor + folio + línea) a todas las escrituras.
+    - Multiplica 'cantidad' por 'unidades' (tamaño del pack) para sumar unidades individuales.
+    - Verifica 'resultado["exito"]' antes de registrar el estado del ítem.
+    """
+    salida = _aplicar_cambios_interno(state)
+    salida.pop("_registro_item", None)
+    salida.pop("_mensaje_op", None)
+    return salida
+
+
+def node_registrar_auditoria(state, config=None):
     """
     Nodo 9: Finaliza el flujo guardando o actualizando el comprobante de auditoría en
     'historial_facturas' de Firestore (Memoria transaccional de largo plazo).
@@ -1551,28 +1663,26 @@ def decidir_ruta_duplicidad(state):
 
 def decidir_ruta_evaluacion(state):
     """
-    Borde condicional 2: Aplica explícitamente la Política de Planificación (IE5):
-    - Prioridad 2 (Faltan datos necesarios): Solicitar corrección (HITL).
-    - Prioridad 4 (Ambigüedad o aumento de costo): Solicitar revisión (HITL).
-    - Prioridad 3 (Equivalencia segura y datos válidos): Aplicar el movimiento.
+    Borde condicional 2 (solo lectura): lee la ruta ya calculada por `node_planificar_item`
+    en `state['politica_planificacion']` sin mutar el estado dentro del borde.
+    Si el borde es invocado de forma aislada en una prueba unitaria sin ejecutar
+    `node_planificar_item`, calcula la ruta sin modificar `state`.
     """
+    pol = state.get("politica_planificacion") or {}
+    ruta_guardada = pol.get("ruta_grafo")
+    if ruta_guardada in ("intervencion_humana", "aplicar_cambios"):
+        return ruta_guardada
+
     item = state.get("item_actual") or {}
     decision = state.get("decision_actual") or {}
     alerta = state.get("alerta_precio") or {}
     campos_ilegibles = _obtener_campos_ilegibles(item)
-
     eval_pol = evaluar_politica_evaluacion_item(
         item=item,
         decision=decision,
         alerta=alerta,
         campos_ilegibles=campos_ilegibles,
     )
-    print(eval_pol["mensaje_formateado"])
-    bitacora = list(state.get("mensajes_bitacora") or [])
-    bitacora.append(eval_pol["mensaje_formateado"])
-    state["mensajes_bitacora"] = bitacora
-    state["politica_planificacion"] = eval_pol
-
     return eval_pol["ruta_grafo"]
 
 
@@ -1588,8 +1698,424 @@ def decidir_ruta_siguiente_item(state):
 
 
 # ============================================================================
-# 3. ENSAMBLAJE DEL GRAFO (LangGraph StateGraph con Checkpointer SQLite)
+# 3. INSTRUMENTACIÓN DE OBSERVABILIDAD Y ENSAMBLAJE DEL GRAFO
 # ============================================================================
+
+_ETAPAS_CON_LINEA = {
+    "recuperar_candidatos",
+    "razonar_homologacion",
+    "evaluar_costo",
+    "planificar_item",
+    "intervencion_humana",
+    "aplicar_cambios",
+}
+
+
+def _construir_detalle_inicial_nodo(
+    etapa: str,
+    state: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Prepara el detalle contextual inicial para el evento del nodo."""
+    datos = state.get("datos_factura") or {}
+    item = state.get("item_actual") or {}
+    decision = state.get("decision_actual") or {}
+
+    if etapa == "extraer":
+        ruta_img = state.get("ruta_imagen") or ""
+        return {"archivo": Path(ruta_img).name if ruta_img else ruta_img}
+    if etapa == "verificar_duplicidad":
+        return {"folio": datos.get("numero_factura"), "proveedor": datos.get("proveedor")}
+    if etapa == "recuperar_candidatos":
+        return {
+            "glosa": _limpiar_texto(item.get("nombre_glosa")),
+            "formato": _limpiar_texto(item.get("formato")),
+            "proveedor": _limpiar_texto(datos.get("proveedor")) or None,
+        }
+    if etapa == "razonar_homologacion":
+        glosa = _limpiar_texto(item.get("nombre_glosa"))
+        return {"glosa": glosa, "glosa_normalizada": glosa.upper() if glosa else ""}
+    if etapa == "evaluar_costo":
+        return {"sku": decision.get("sku_seleccionado")}
+    if etapa == "intervencion_humana":
+        return {
+            "glosa": _limpiar_texto(item.get("nombre_glosa")),
+            "sku_previo": decision.get("sku_seleccionado"),
+        }
+    if etapa == "aplicar_cambios":
+        return {"id_operacion": _obtener_identidad_linea(state, item)["id_operacion"]}
+    if etapa == "registrar_auditoria":
+        return {
+            "folio": _limpiar_texto(datos.get("numero_factura")) or "S/F",
+            "proveedor": _limpiar_texto(datos.get("proveedor")) or "DESCONOCIDO",
+            "total_items": len(state.get("items_procesados") or []),
+        }
+    return None
+
+
+def _clasificar_resultado_nodo(
+    etapa: str,
+    state: Dict[str, Any],
+    salida: Any,
+    span: Any,
+    run_id: str,
+    thread_id: str,
+    linea_id: Optional[int],
+) -> None:
+    """
+    Traduce el diccionario devuelto por cada nodo en resultado estructurado, métricas
+    y detección explícita de errores devueltos sin lanzar excepción (`ERROR_EXTRACCION`,
+    `ERROR_CONSULTA`, `exito=False`, `ERROR_TRANSACCIONAL`, etc.).
+    """
+    out = salida if isinstance(salida, dict) else {}
+
+    if etapa == "extraer":
+        estado_fin = out.get("estado_final")
+        datos_f = out.get("datos_factura") or {}
+        prov = _limpiar_texto(datos_f.get("proveedor")) or None
+        folio = _limpiar_texto(datos_f.get("numero_factura")) or None
+        if estado_fin == "ERROR_EXTRACCION":
+            motivo = datos_f.get("motivo_sin_items") or "Error de extracción"
+            span.set_resultado(
+                "ERROR_EXTRACCION",
+                detalle={"motivo": motivo},
+                tipo_error="ERROR_EXTRACCION",
+                mensaje_error=motivo,
+            )
+            return
+        if estado_fin == "PENDIENTE_REVISION":
+            span.set_resultado(
+                "DOC_SIN_ITEMS",
+                detalle={"proveedor": prov, "folio": folio, "total_items": 0},
+            )
+            return
+        span.set_resultado(
+            "OK",
+            detalle={"proveedor": prov, "folio": folio, "total_items": len(out.get("items_pendientes") or [])},
+        )
+        return
+
+    if etapa == "verificar_duplicidad":
+        if state.get("estado_final") == "ERROR_EXTRACCION":
+            span.set_resultado("OMITIDO_ERROR_EXTRACCION")
+            return
+        if out.get("estado_final") == "ERROR":
+            info_dup = out.get("info_duplicada")
+            bit = out.get("mensajes_bitacora") or []
+            msg_err = str(bit[-1]) if bit else "Error al consultar duplicidad en Firestore"
+            span.set_resultado(
+                "ERROR",
+                detalle={"tiene_info": bool(info_dup)},
+                tipo_error="ERROR_CONSULTA",
+                mensaje_error=msg_err,
+            )
+            return
+        if out.get("es_duplicada"):
+            span.set_resultado("DUPLICADA", detalle={"prioridad": 1})
+            return
+        pol = out.get("politica_planificacion") or {}
+        if pol.get("prioridad") == 5:
+            span.set_resultado(
+                "REINTENTO_SELECTIVO",
+                detalle={
+                    "conservados": len(out.get("items_procesados") or []),
+                    "pendientes_reintento": len(out.get("items_pendientes") or []),
+                },
+            )
+            return
+        span.set_resultado("OK", detalle={"estado_verificacion": "VERIFICADA"})
+        return
+
+    if etapa == "manejar_duplicada":
+        if out.get("estado_final") == "ERROR":
+            bit = out.get("mensajes_bitacora") or []
+            msg_err = str(bit[-1]) if bit else "Error de consulta de duplicidad"
+            span.set_resultado("ERROR", tipo_error="ERROR_CONSULTA_DUPLICIDAD", mensaje_error=msg_err)
+            return
+        folio = (state.get("datos_factura") or {}).get("numero_factura")
+        span.set_resultado("DUPLICADO_IGNORADO", detalle={"folio": folio})
+        return
+
+    if etapa == "preparar_siguiente_item":
+        item_act = out.get("item_actual") or {}
+        span.set_resultado(
+            "OK",
+            detalle={
+                "glosa": item_act.get("nombre_glosa"),
+                "es_pack": bool(item_act.get("es_pack")),
+                "unidades_ilegibles": bool(item_act.get("unidades_ilegibles")),
+            },
+        )
+        return
+
+    if etapa == "recuperar_candidatos":
+        item_st = state.get("item_actual") or {}
+        glosa = _limpiar_texto(item_st.get("nombre_glosa"))
+        cands = out.get("candidatos_actuales") or []
+        skus_rec = [c.get("sku") for c in cands if isinstance(c, dict) and c.get("sku")]
+        if not glosa:
+            span.set_resultado(
+                "GLOSA_ILEGIBLE",
+                detalle={"total_candidatos": 0, "cantidad_candidatos": 0, "skus_recuperados": []},
+            )
+            return
+        cand_eq = next(
+            (c for c in cands if isinstance(c, dict) and c.get("equivalencia_aprobada") is True),
+            None,
+        )
+        if cand_eq is not None:
+            span.set_modelo("MEMORIA_EQUIVALENCIAS")
+            span.set_resultado(
+                "MEMORIA_APROBADA",
+                detalle={
+                    "sku": cand_eq.get("sku"),
+                    "total_candidatos": len(cands),
+                    "cantidad_candidatos": len(cands),
+                    "skus_recuperados": skus_rec,
+                },
+            )
+            return
+        span.set_modelo(EMBEDDING_MODEL_NAME)
+        span.set_resultado(
+            "OK" if cands else "SIN_CANDIDATOS",
+            detalle={
+                "total_candidatos": len(cands),
+                "cantidad_candidatos": len(cands),
+                "skus_recuperados": skus_rec,
+            },
+        )
+        return
+
+    if etapa == "razonar_homologacion":
+        cands = state.get("candidatos_actuales") or []
+        item_st = state.get("item_actual") or {}
+        glosa = _limpiar_texto(item_st.get("nombre_glosa"))
+        cand_eq = next(
+            (c for c in cands if isinstance(c, dict) and c.get("equivalencia_aprobada") is True),
+            None,
+        )
+        if glosa and cand_eq is not None:
+            span.set_modelo("MEMORIA_EQUIVALENCIAS")
+        dec = out.get("decision_actual") or {}
+        sku = dec.get("sku_seleccionado")
+        span.set_resultado(
+            "OK" if sku else "SIN_MATCH",
+            detalle={
+                "sku_seleccionado": sku,
+                "confianza": float(dec.get("confianza") or 0.0),
+                "requiere_revision": bool(dec.get("requiere_revision", False)),
+                "glosa_normalizada": glosa.upper() if glosa else "",
+            },
+        )
+        return
+
+    if etapa == "evaluar_costo":
+        item_act = out.get("item_actual") or state.get("item_actual") or {}
+        alerta = out.get("alerta_precio") or {}
+        hay_alerta = bool(alerta.get("alerta"))
+        span.set_resultado(
+            "ALERTA" if hay_alerta else "OK",
+            detalle={
+                "costo_unitario": item_act.get("costo_unitario_normalizado"),
+                "tipo_precio": item_act.get("tipo_precio"),
+                "ambiguo": bool(item_act.get("ambiguedad_costo")),
+                "alerta": hay_alerta,
+            },
+        )
+        return
+
+    if etapa == "planificar_item":
+        pol = out.get("politica_planificacion") or {}
+        prio = pol.get("prioridad")
+        ruta = pol.get("ruta_grafo")
+        span.set_resultado(
+            "REQUIERE_HITL" if ruta == "intervencion_humana" else "AUTO_APLICAR",
+            detalle={
+                "prioridad": prio,
+                "regla": pol.get("regla"),
+                "accion": pol.get("accion"),
+                "ruta_grafo": ruta,
+                "campos_ilegibles": pol.get("campos_ilegibles") or [],
+            },
+            tipo_error="DATOS_INVALIDOS_O_FALTANTES" if prio == 2 else None,
+            mensaje_error=pol.get("detalle") if prio == 2 else None,
+        )
+        return
+
+    if etapa == "intervencion_humana":
+        datos_accion = out.get("datos_intervencion_humana") or {}
+        tipo = datos_accion.get("tipo_accion", "OMITIR")
+        sku_res = datos_accion.get("sku")
+        item_st = state.get("item_actual") or {}
+        glosa = _limpiar_texto(item_st.get("nombre_glosa"))
+        decision_prev = state.get("decision_actual") or {}
+        sku_previo = decision_prev.get("sku_seleccionado")
+        cands_prev = state.get("candidatos_actuales") or []
+        skus_candidatos = [c.get("sku") for c in cands_prev if isinstance(c, dict) and c.get("sku")]
+        propuesta_auto = {
+            "sku_propuesto": sku_previo,
+            "confianza": decision_prev.get("confianza"),
+            "requiere_revision": decision_prev.get("requiere_revision"),
+        }
+        correccion_hum = {
+            "tipo_accion": tipo,
+            "sku_confirmado": sku_res,
+        }
+        span.set_resultado(
+            "DECISION_APLICADA",
+            detalle={
+                "tipo_accion": tipo,
+                "sku_confirmado": sku_res,
+                "propuesta_automatica": propuesta_auto,
+                "correccion_humana": correccion_hum,
+                "skus_candidatos": skus_candidatos,
+            },
+        )
+        if tipo in ("ACTUALIZAR_EXISTENTE", "CREAR_NUEVO") and glosa and sku_res:
+            es_ok = sku_previo is not None and str(sku_previo) == str(sku_res)
+            origen_fallo = diagnosticar_origen_fallo_homologacion(
+                sku_esperado=str(sku_res),
+                sku_predicho=sku_previo,
+                skus_candidatos=skus_candidatos,
+                es_correcto=es_ok,
+            )
+            guardar_evaluacion(
+                glosa_evaluada=glosa,
+                sku_predicho=sku_previo,
+                sku_esperado=str(sku_res),
+                es_correcto=es_ok,
+                run_id=run_id,
+                thread_id=thread_id,
+                linea_id=linea_id,
+                escenario=state.get("escenario_ejecucion") or "hitl_produccion",
+                confianza_heuristica=decision_prev.get("confianza"),
+                requirio_hitl=True,
+                origen_verdad="OPERADOR_HITL",
+                notas=f"Acción HITL: {tipo}",
+                detalle={
+                    "propuesta_automatica": propuesta_auto,
+                    "correccion_humana": correccion_hum,
+                    "skus_candidatos": skus_candidatos,
+                    "origen_fallo": origen_fallo,
+                },
+            )
+        return
+
+    if etapa == "aplicar_cambios":
+        procesados = out.get("items_procesados") or []
+        reg = procesados[-1] if procesados else {}
+        estado_reg = reg.get("estado", "PENDIENTE")
+        es_err = estado_reg in ("ERROR_ESCRITURA", "ERROR_TRANSACCIONAL")
+        bit = out.get("mensajes_bitacora") or []
+        msg_err = str(bit[-1]) if bit else f"Error al aplicar cambios ({estado_reg})"
+        span.set_resultado(
+            "ERROR" if es_err else estado_reg,
+            detalle={
+                "sku": reg.get("sku_homologado"),
+                "cantidad": reg.get("cantidad"),
+                "estado_item": estado_reg,
+                "ya_aplicado_previamente": bool(reg.get("ya_aplicado_previamente")),
+            },
+            tipo_error=estado_reg if es_err else None,
+            mensaje_error=msg_err if es_err else None,
+        )
+        return
+
+    if etapa == "registrar_auditoria":
+        estado_aud = out.get("estado_final") or "COMPLETADO"
+        span.set_resultado(
+            estado_aud,
+            detalle={
+                "auditoria_id": out.get("auditoria_id"),
+                "total_items": len(out.get("items_procesados") or []),
+            },
+            tipo_error="ERROR_EXTRACCION" if estado_aud == "ERROR_EXTRACCION" else None,
+        )
+        return
+
+    # Respaldo genérico para cualquier nodo personalizado que retorne errores en diccionario
+    tipo_err, msg_err = inspeccionar_error_diccionario(out)
+    if tipo_err:
+        span.set_resultado("ERROR", tipo_error=tipo_err, mensaje_error=msg_err)
+    else:
+        span.set_resultado("OK")
+
+
+def envolver_nodo_observabilidad(etapa: str, nodo_fn: Callable) -> Callable:
+    """
+    Envuelve un nodo de LangGraph para registrar automáticamente inicio, fin, duración,
+    resultado y errores (incluyendo errores retornados en diccionarios sin excepción),
+    sin duplicar código de observabilidad dentro de cada nodo.
+    """
+    def _nodo_envuelto(state: AgentState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        run_id, thread_id = _resolver_ids_traza(
+            state,
+            config=config,
+            crear_si_falta=(etapa == "extraer"),
+        )
+        if etapa == "preparar_siguiente_item":
+            pendientes = state.get("items_pendientes") or []
+            linea_id = (
+                _obtener_identidad_linea(state, pendientes[0])["linea_id"]
+                if pendientes
+                else None
+            )
+        elif etapa in _ETAPAS_CON_LINEA:
+            linea_id = _obtener_identidad_linea(state, state.get("item_actual") or {})["linea_id"]
+        else:
+            linea_id = None
+
+        detalle_inicial = _construir_detalle_inicial_nodo(etapa, state)
+
+        with registrar_operacion(
+            etapa=etapa,
+            run_id=run_id,
+            thread_id=thread_id,
+            linea_id=linea_id,
+            version_sistema=state.get("version_sistema") or SYSTEM_VERSION,
+            detalle_inicial=detalle_inicial,
+        ) as span:
+            salida = nodo_fn(state, config=config)
+            _clasificar_resultado_nodo(
+                etapa=etapa,
+                state=state,
+                salida=salida,
+                span=span,
+                run_id=run_id,
+                thread_id=thread_id,
+                linea_id=linea_id,
+            )
+
+            # Detección adicional de errores en diccionario si la etapa no fijó error específico
+            if span.tipo_error is None:
+                tipo_dicc, msg_dicc = inspeccionar_error_diccionario(salida)
+                if tipo_dicc:
+                    span.set_resultado("ERROR", tipo_error=tipo_dicc, mensaje_error=msg_dicc)
+
+            if isinstance(salida, dict):
+                salida = dict(salida)
+                run_prev = state.get("run_id")
+                if run_prev and str(run_prev) != run_id and "parent_run_id" not in salida:
+                    salida["parent_run_id"] = str(run_prev)
+                if etapa == "extraer" or str(run_prev or "") != run_id or not state.get("thread_id"):
+                    salida.setdefault("run_id", run_id)
+                    salida.setdefault("thread_id", thread_id)
+
+        if etapa in ("manejar_duplicada", "registrar_auditoria"):
+            estado_completo = dict(state)
+            if isinstance(salida, dict):
+                estado_completo.update(salida)
+            finalizar_traza_ejecucion(
+                run_id=run_id,
+                estado_final=str(estado_completo.get("estado_final") or "COMPLETADO"),
+                datos_estado=estado_completo,
+            )
+
+        return salida
+
+    _nodo_envuelto.__name__ = getattr(nodo_fn, "__name__", f"nodo_{etapa}")
+    _nodo_envuelto.__doc__ = getattr(nodo_fn, "__doc__", None)
+    return _nodo_envuelto
+
 
 _grafo_compilado_singleton = None
 
@@ -1606,17 +2132,21 @@ def crear_grafo_agente(checkpointer=None):
     """
     builder = StateGraph(AgentState)
 
-    # Registrar Nodos
-    builder.add_node("extraer", node_extraer)
-    builder.add_node("verificar_duplicidad", node_verificar_duplicidad)
-    builder.add_node("manejar_duplicada", node_manejar_duplicada)
-    builder.add_node("preparar_siguiente_item", node_preparar_siguiente_item)
-    builder.add_node("recuperar_candidatos", node_recuperar_candidatos)
-    builder.add_node("razonar_homologacion", node_razonar_homologacion)
-    builder.add_node("evaluar_costo", node_evaluar_costo)
-    builder.add_node("intervencion_humana", node_intervencion_humana)
-    builder.add_node("aplicar_cambios", node_aplicar_cambios)
-    builder.add_node("registrar_auditoria", node_registrar_auditoria)
+    nodos_registrados = [
+        ("extraer", node_extraer),
+        ("verificar_duplicidad", node_verificar_duplicidad),
+        ("manejar_duplicada", node_manejar_duplicada),
+        ("preparar_siguiente_item", node_preparar_siguiente_item),
+        ("recuperar_candidatos", node_recuperar_candidatos),
+        ("razonar_homologacion", node_razonar_homologacion),
+        ("evaluar_costo", node_evaluar_costo),
+        ("planificar_item", node_planificar_item),
+        ("intervencion_humana", node_intervencion_humana),
+        ("aplicar_cambios", node_aplicar_cambios),
+        ("registrar_auditoria", node_registrar_auditoria),
+    ]
+    for nombre_nodo, fn_nodo in nodos_registrados:
+        builder.add_node(nombre_nodo, envolver_nodo_observabilidad(nombre_nodo, fn_nodo))
 
     # Conectar Bordes y Flujo
     builder.add_edge(START, "extraer")
@@ -1638,10 +2168,11 @@ def crear_grafo_agente(checkpointer=None):
     builder.add_edge("preparar_siguiente_item", "recuperar_candidatos")
     builder.add_edge("recuperar_candidatos", "razonar_homologacion")
     builder.add_edge("razonar_homologacion", "evaluar_costo")
+    builder.add_edge("evaluar_costo", "planificar_item")
 
-    # Bifurcación 2: Decisión de revisión humana vs auto-escritura
+    # Bifurcación 2: Decisión de revisión humana vs auto-escritura (borde condicional puro)
     builder.add_conditional_edges(
-        "evaluar_costo",
+        "planificar_item",
         decidir_ruta_evaluacion,
         {
             "intervencion_humana": "intervencion_humana",

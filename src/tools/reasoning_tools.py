@@ -15,7 +15,8 @@ from langchain_core.tools import tool
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 
-from src.services.llm import get_reasoning_llm
+from src.services.llm import get_reasoning_llm, identificar_proveedor_y_modelo_llm
+from src.observability.events import registrar_operacion
 
 
 class ResultadoHomologacion(BaseModel):
@@ -232,17 +233,8 @@ Responde ÚNICAMENTE en formato JSON con la siguiente estructura:
 def razonar_homologacion(glosa_factura, formato_factura=None, candidatos=None):
     """
     Utiliza el LLM para razonar sobre abreviaciones y similitudes entre una glosa de factura y los candidatos recuperados.
-    Valida estrictamente que el SKU seleccionado pertenezca a los candidatos y calcula una única vez la
-    puntuación heurística de confianza (70% LLM + 30% similitud vectorial coseno).
-
-    Args:
-        glosa_factura (str): Glosa de la línea de factura a homologar.
-        formato_factura (str | None): Formato detectado de la línea de factura (opcional).
-        candidatos (list[dict] | None): Lista de candidatos del catálogo para comparar (opcional).
-
-    Returns:
-        dict: Diccionario validado con "sku_seleccionado", "confianza" (puntuación heurística),
-              "justificacion" y "requiere_revision".
+    Captura la respuesta cruda del modelo antes de parsear a JSON para conservar tokens, modelo/proveedor,
+    propuesta cruda, fallos de interpretación/validación y solicitud de revisión.
     """
     lista_candidatos = candidatos or []
     if not lista_candidatos:
@@ -254,15 +246,133 @@ def razonar_homologacion(glosa_factura, formato_factura=None, candidatos=None):
         }, candidatos=[])
 
     llm = get_reasoning_llm(temperature=0.0)
-    cadena = PROMPT_HOMOLOGACION | llm | JsonOutputParser()
+    info_llm = identificar_proveedor_y_modelo_llm(llm)
+    modelo_nombre = info_llm["modelo"]
+    proveedor_llm = info_llm["proveedor"]
+    parser = JsonOutputParser()
+    skus_candidatos = [
+        str(c.get("sku")).strip()
+        for c in lista_candidatos
+        if isinstance(c, dict) and c.get("sku")
+    ]
 
-    resultado_crudo = cadena.invoke({
-        "glosa_factura": glosa_factura,
-        "formato_factura": formato_factura or "No especificado",
-        "candidatos": json.dumps(lista_candidatos, indent=2, ensure_ascii=False),
-    })
+    with registrar_operacion(
+        etapa="llm_homologacion",
+        modelo=modelo_nombre,
+        numero_intento=1,
+        detalle_inicial={
+            "proveedor_llm": proveedor_llm,
+            "glosa_factura": glosa_factura,
+            "formato_factura": formato_factura or "No especificado",
+            "num_candidatos": len(lista_candidatos),
+            "skus_candidatos": skus_candidatos,
+        },
+    ) as span:
+        mensajes = PROMPT_HOMOLOGACION.invoke({
+            "glosa_factura": glosa_factura,
+            "formato_factura": formato_factura or "No especificado",
+            "candidatos": json.dumps(lista_candidatos, indent=2, ensure_ascii=False),
+        })
+        respuesta_llm = llm.invoke(mensajes)
 
-    return validar_respuesta_homologacion(resultado_crudo, candidatos=lista_candidatos)
+        usage_meta = getattr(respuesta_llm, "usage_metadata", None)
+        if isinstance(usage_meta, dict):
+            span.set_tokens(
+                entrada=usage_meta.get("input_tokens"),
+                salida=usage_meta.get("output_tokens"),
+                total=usage_meta.get("total_tokens"),
+            )
+        else:
+            resp_meta = getattr(respuesta_llm, "response_metadata", None)
+            if isinstance(resp_meta, dict):
+                tu = resp_meta.get("token_usage") or {}
+                if isinstance(tu, dict) and tu:
+                    span.set_tokens(
+                        entrada=tu.get("prompt_tokens"),
+                        salida=tu.get("completion_tokens"),
+                        total=tu.get("total_tokens"),
+                    )
+                if resp_meta.get("model_name"):
+                    span.set_modelo(str(resp_meta["model_name"]))
+                elif resp_meta.get("model"):
+                    span.set_modelo(str(resp_meta["model"]))
+
+        # Captura explícita antes de convertir al JSON final
+        if isinstance(respuesta_llm, dict):
+            resultado_crudo = respuesta_llm
+        else:
+            try:
+                resultado_crudo = parser.invoke(respuesta_llm)
+            except Exception as exc_parse:
+                validado_err = validar_estructura_homologacion({
+                    "sku_seleccionado": None,
+                    "confianza": 0.0,
+                    "justificacion": f"Fallo de interpretación JSON del modelo: {exc_parse}",
+                    "requiere_revision": True,
+                }, candidatos=lista_candidatos)
+                span.set_resultado(
+                    "ERROR_INTERPRETACION",
+                    tipo_error="ERROR_INTERPRETACION_JSON",
+                    mensaje_error=str(exc_parse),
+                    detalle={
+                        "proveedor_llm": proveedor_llm,
+                        "sku_propuesto": None,
+                        "confianza": 0.0,
+                        "solicitud_revision": True,
+                        "fallo_interpretacion": True,
+                        "skus_candidatos": skus_candidatos,
+                    },
+                )
+                return validado_err
+
+        sku_crudo = resultado_crudo.get("sku_seleccionado") if isinstance(resultado_crudo, dict) else None
+        confianza_cruda = resultado_crudo.get("confianza") if isinstance(resultado_crudo, dict) else None
+
+        fallo_validacion = None
+        if not isinstance(resultado_crudo, dict):
+            fallo_validacion = "FORMATO_ESQUEMA_INVALIDO"
+        else:
+            if isinstance(sku_crudo, str):
+                sku_crudo_limpio = sku_crudo.strip()
+                if (
+                    sku_crudo_limpio
+                    and sku_crudo_limpio.lower() not in ("null", "none", "n/a", "ninguno")
+                    and sku_crudo_limpio not in skus_candidatos
+                ):
+                    fallo_validacion = "SKU_FUERA_DE_CANDIDATOS"
+            if fallo_validacion is None and confianza_cruda is not None:
+                try:
+                    c_float = float(confianza_cruda) if not isinstance(confianza_cruda, bool) else -1.0
+                    if not (0.0 <= c_float <= 1.0):
+                        fallo_validacion = "CONFIANZA_FUERA_DE_RANGO"
+                except (ValueError, TypeError):
+                    fallo_validacion = "CONFIANZA_FUERA_DE_RANGO"
+
+        validado = validar_respuesta_homologacion(resultado_crudo, candidatos=lista_candidatos)
+        resultado_span = (
+            "ERROR_VALIDACION"
+            if fallo_validacion
+            else ("OK" if validado.get("sku_seleccionado") else "SIN_MATCH")
+        )
+        span.set_resultado(
+            resultado_span,
+            tipo_error=fallo_validacion,
+            mensaje_error=validado.get("justificacion") if fallo_validacion else None,
+            detalle={
+                "proveedor_llm": proveedor_llm,
+                "sku_propuesto_crudo": sku_crudo,
+                "confianza_cruda_llm": confianza_cruda,
+                "sku_propuesto": validado.get("sku_seleccionado"),
+                "sku_seleccionado": validado.get("sku_seleccionado"),
+                "confianza": validado.get("confianza"),
+                "requiere_revision": validado.get("requiere_revision"),
+                "solicitud_revision": bool(validado.get("requiere_revision")),
+                "fallo_interpretacion": False,
+                "fallo_validacion": fallo_validacion,
+                "skus_candidatos": skus_candidatos,
+            },
+        )
+        return validado
 
 
 import re
